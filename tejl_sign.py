@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import glob
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,15 +38,104 @@ CA_DIR = "/Applications/CertiliaMiddleware.app/Contents/certificates"
 BOX_W, BOX_H = 220, 36  # points
 FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"  # has Croatian glyphs (č ć đ š ž)
 
+_EN_WORDS = {
+    "the", "and", "of", "to", "in", "for", "this", "is", "with", "under",
+    "agreement", "offer", "shall", "client", "supplier", "executor",
+    "signature", "between", "parties", "terms", "valid", "until",
+}
+_HR_WORDS = {
+    "je", "se", "su", "za", "na", "od", "iz", "ili", "koji", "koje",
+    "ugovor", "ponuda", "naručitelj", "izvršitelj", "članak", "potpis",
+    "između", "stranke", "uvjeti", "vrijedi", "dobavljač", "datum",
+}
 
-# ---------- placement ----------
 
-def find_box(pdf_path: Path, anchor: str) -> tuple[int, tuple[float, float, float, float]]:
+# ---------- language & placement ----------
+
+def detect_lang(pdf_path: Path) -> str:
+    """Detect whether a PDF is predominantly English ('en') or Croatian ('hr')."""
+    import pymupdf as fitz
+
+    doc = fitz.open(pdf_path)
+    try:
+        txt = "\n".join(page.get_text() for page in doc).lower()
+    finally:
+        doc.close()
+    words = [w.strip(".,;:()\"'–—-/") for w in txt.split()]
+    en_c = sum(1 for w in words if w in _EN_WORDS)
+    hr_c = sum(1 for w in words if w in _HR_WORDS)
+    # English TEJL docs still include Croatian company legal name ("obrt za proizvodnju softvera")
+    # in headers/footers, so require a clear English majority (4:1) to select English.
+    if en_c >= 15 and en_c >= 4 * hr_c:
+        return "en"
+    return "hr"
+
+
+def _find_signer_stamp_box(page, signer_cn: str) -> tuple[float, float, float, float] | None:
+    """Find the Stamp / M.P. box in the signer's own column on a TEJL signature page."""
+    h = page.rect.height
+    name_hits = [r for r in page.search_for(signer_cn) if r.y0 < h - 60]
+    if not name_hits:
+        return None
+
+    stamp_hits = []
+    for kw in ("Stamp", "M.P.", "Pečat"):
+        stamp_hits.extend(page.search_for(kw))
+    if not stamp_hits:
+        return None
+
+    # Prefer the lowest signer occurrence above the page footer (signature block)
+    for nr in reversed(name_hits):
+        col_stamps = [
+            sr for sr in stamp_hits
+            if 20 < (sr.y0 - nr.y1) < 130 and (nr.x0 - 20) <= sr.x0 <= (nr.x0 + 230)
+        ]
+        if not col_stamps:
+            continue
+        sr = col_stamps[0]
+        # Look for top/bottom horizontal lines of the dashed stamp box in this column
+        hlines = []
+        for d in page.get_drawings():
+            r = d["rect"]
+            if r.width >= 150 and r.height <= 3 and r.x0 <= sr.x0 and r.x1 >= sr.x1:
+                hlines.append(r)
+        above = [r for r in hlines if 0 < (sr.y0 - r.y1) <= 25]
+        below = [r for r in hlines if 0 < (r.y0 - sr.y1) <= 25]
+        if above and below:
+            top = max(above, key=lambda r: r.y1)
+            bot = min(below, key=lambda r: r.y0)
+            x1 = max(top.x0, bot.x0) + 1.5
+            x2 = min(top.x1, bot.x1) - 1.5
+            y1 = h - bot.y0 + 1.5
+            y2 = h - top.y1 - 1.5
+            if x2 - x1 >= 120 and y2 - y1 >= 22:
+                return (x1, y1, x2, y2)
+        x1 = min(nr.x0, page.rect.width - BOX_W - 20)
+        yb = h - sr.y1 - 10
+        return (x1, yb, x1 + BOX_W, yb + BOX_H)
+    return None
+
+
+def find_box(
+    pdf_path: Path,
+    anchor: str,
+    *,
+    signer_cn: str | None = None,
+    explicit_box: tuple[float, float, float, float] | None = None,
+    anchor_explicit: bool = False,
+) -> tuple[int, tuple[float, float, float, float]]:
     """Return (page_index, (x1, y1, x2, y2)) in PDF user space (origin bottom-left)."""
     import pymupdf as fitz
 
     doc = fitz.open(pdf_path)
     try:
+        if explicit_box is not None:
+            return len(doc) - 1, explicit_box
+        if not anchor_explicit and signer_cn:
+            for pno in range(len(doc) - 1, -1, -1):
+                found = _find_signer_stamp_box(doc[pno], signer_cn)
+                if found is not None:
+                    return pno, found
         for pno in range(len(doc) - 1, -1, -1):
             page = doc[pno]
             hits = page.search_for(anchor) if anchor else []
@@ -163,8 +253,29 @@ def make_signer_card(args):
     print(f"Token: {token.label.strip()} | signing as: {chosen['cert'].subject.human_friendly}")
     if token.flags & pkcs11.TokenFlag.PROTECTED_AUTHENTICATION_PATH:
         sys.exit("this card uses a PIN pad; PIN-pad signing is not supported yet")
-    pin = getpass.getpass("eOI signing PIN (kept in memory for this batch only, never stored): ")
+    pin = prompt_pin()
     return EoiSigner(token, chosen["id"], chosen["cert"], pin), None
+
+
+def prompt_pin() -> str:
+    """Read the eOI signing PIN from TTY, or via native macOS hidden dialog when non-interactive."""
+    prompt = "eOI signing PIN (kept in memory for this batch only, never stored): "
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    if sys.platform == "darwin":
+        script = (
+            'text returned of (display dialog '
+            '"Enter eOI signing PIN (kept in memory for this batch only, never stored):" '
+            'default answer "" with hidden answer with title "tejl-sign")'
+        )
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if res.returncode != 0:
+            sys.exit("signing cancelled (PIN dialog dismissed)")
+        pin = res.stdout.rstrip("\r\n")
+        if not pin:
+            sys.exit("empty PIN; signing cancelled")
+        return pin
+    sys.exit("interactive terminal required to enter eOI signing PIN")
 
 
 def _make_eoi_signer_class():
@@ -232,42 +343,121 @@ def signer_name(signer) -> str:
     return cn
 
 
-def stamp_image(name: str, location: str, qualified: bool):
-    """Visible stamp as a high-resolution image (exact Croatian glyphs, no PDF font issues)."""
+def _fit_font(draw, text: str, max_w: float, start_px: float, min_px: float):
+    from PIL import ImageFont
+
+    size = start_px
+    while size > min_px:
+        font = ImageFont.truetype(FONT, int(round(size)))
+        if draw.textlength(text, font=font) <= max_w:
+            return font
+        size -= 2
+    return ImageFont.truetype(FONT, int(round(min_px)))
+
+
+def stamp_image(
+    name: str,
+    location: str,
+    qualified: bool,
+    *,
+    lang: str = "hr",
+    box_w: float = BOX_W,
+    box_h: float = BOX_H,
+):
+    """Visible stamp as a high-resolution image (exact Croatian/English glyphs, no PDF font issues)."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     scale = 8  # px per point
-    img = Image.new("RGB", (BOX_W * scale, BOX_H * scale), "white")
+    w_px = int(round(box_w * scale))
+    h_px = int(round(box_h * scale))
+    img = Image.new("RGB", (w_px, h_px), "white")
     d = ImageDraw.Draw(img)
-    big = ImageFont.truetype(FONT, 9 * scale)
-    small = ImageFont.truetype(FONT, 7 * scale)
-    now = datetime.now(ZoneInfo("Europe/Zagreb")).strftime("%d.%m.%Y. %H:%M %Z")
-    d.text((0, 1 * scale), "Elektronički potpisao/la:", font=small, fill=(70, 70, 70))
-    d.text((0, 11 * scale), name, font=big, fill=(0, 0, 0))
-    tail = " · kvalificirani e-potpis (eOI)" if qualified else " · TESTNI potpis"
-    d.text((0, 24 * scale), f"{location}, {now}{tail}", font=small, fill=(70, 70, 70))
+
+    # Scale typography proportionally when placed inside shorter template Stamp boxes (~28-30 pt)
+    k = min(1.0, box_h / BOX_H)
+    pad_x = 4 * scale
+    max_w = w_px - 2 * pad_x
+
+    tz = ZoneInfo("Europe/Zagreb")
+    if lang == "en":
+        header = "Digitally signed by:"
+        now = datetime.now(tz).strftime("%d.%m.%Y %H:%M %Z")
+        tail = " · qualified e-signature (eOI)" if qualified else " · TEST signature"
+    else:
+        header = "Elektronički potpisao/la:"
+        now = datetime.now(tz).strftime("%d.%m.%Y. %H:%M %Z")
+        tail = " · kvalificirani e-potpis (eOI)" if qualified else " · TESTNI potpis"
+    footer = f"{location}, {now}{tail}"
+
+    small_px = max(5.5, 7.0 * k) * scale
+    big_px = max(7.2, 9.0 * k) * scale
+    f_hdr = _fit_font(d, header, max_w, small_px, 4.5 * scale)
+    f_name = _fit_font(d, name, max_w, big_px, 5.5 * scale)
+    f_ftr = _fit_font(d, footer, max_w, small_px, 4.5 * scale)
+
+    # Vertically center the 3 lines inside the box
+    y_hdr = int(round(h_px * 0.06))
+    y_name = int(round(h_px * 0.34))
+    y_ftr = int(round(h_px * 0.69))
+    d.text((pad_x, y_hdr), header, font=f_hdr, fill=(70, 70, 70))
+    d.text((pad_x, y_name), name, font=f_name, fill=(0, 0, 0))
+    d.text((pad_x, y_ftr), footer, font=f_ftr, fill=(70, 70, 70))
     return img
 
 
-def sign_one(signer, src: Path, dst: Path, args) -> None:
+def _parse_box(spec: str | None) -> tuple[float, float, float, float] | None:
+    if not spec:
+        return None
+    parts = [float(x.strip()) for x in spec.split(",")]
+    if len(parts) != 4:
+        sys.exit("--box must be x1,y1,x2,y2 (4 comma-separated points in PDF user space)")
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def sign_one(signer, src: Path, dst: Path, args) -> str:
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.pdf_utils.layout import AxisAlignment, Margins, SimpleBoxLayoutRule
     from pyhanko.sign import fields, signers
     from pyhanko.stamp import TextStampStyle
     from pyhanko.pdf_utils.images import PdfImage
 
-    page, box = find_box(src, args.anchor)
-    field = "Potpis"
+    lang = detect_lang(src) if args.lang == "auto" else args.lang
+    cn = signer_name(signer)
+    explicit_box = _parse_box(args.box)
+    anchor_explicit = args.anchor is not None
+    anchor = args.anchor if anchor_explicit else "M.P."
+
+    page, box = find_box(
+        src,
+        anchor,
+        signer_cn=cn,
+        explicit_box=explicit_box,
+        anchor_explicit=anchor_explicit,
+    )
+    box_w = max(1.0, box[2] - box[0])
+    box_h = max(1.0, box[3] - box[1])
+    field = "Signature" if lang == "en" else "Potpis"
+    reason = args.reason if args.reason is not None else (
+        "Qualified electronic signature" if lang == "en" else "Ponuda"
+    )
     style = TextStampStyle(
         stamp_text="",
         border_width=0,
-        background=PdfImage(stamp_image(signer_name(signer), args.location, qualified=not args.p12)),
+        background=PdfImage(
+            stamp_image(cn, args.location, qualified=not args.p12, lang=lang, box_w=box_w, box_h=box_h)
+        ),
+        background_layout=SimpleBoxLayoutRule(
+            x_align=AxisAlignment.ALIGN_MIN,
+            y_align=AxisAlignment.ALIGN_MID,
+            margins=Margins.uniform(0),
+        ),
         background_opacity=1,
     )
     meta = signers.PdfSignatureMetadata(
         field_name=field,
-        reason=args.reason,
+        reason=reason,
         location=args.location,
         subfilter=fields.SigSeedSubFilter.PADES,
         md_algorithm="sha384",
@@ -279,7 +469,10 @@ def sign_one(signer, src: Path, dst: Path, args) -> None:
         timestamper = HTTPTimeStamper(args.tsa)
     with src.open("rb") as inf:
         w = IncrementalPdfFileWriter(inf)
-        fields.append_signature_field(w, sig_field_spec=fields.SigFieldSpec(field, on_page=page, box=tuple(int(v) for v in box)))
+        fields.append_signature_field(
+            w,
+            sig_field_spec=fields.SigFieldSpec(field, on_page=page, box=tuple(int(round(v)) for v in box)),
+        )
         pdf_signer = signers.PdfSigner(meta, signer=signer, stamp_style=style, timestamper=timestamper)
         tmp = dst.with_name(dst.name + ".part")
         try:
@@ -288,6 +481,7 @@ def sign_one(signer, src: Path, dst: Path, args) -> None:
             tmp.replace(dst)
         finally:
             tmp.unlink(missing_ok=True)
+    return lang
 
 
 def cmd_sign(args) -> None:
@@ -303,8 +497,8 @@ def cmd_sign(args) -> None:
             dst = out / f.name
             if dst.resolve() == f.resolve():
                 sys.exit(f"refusing to overwrite the source: {f}")
-            sign_one(signer, f, dst, args)
-            print(f"signed  {dst}")
+            lang = sign_one(signer, f, dst, args)
+            print(f"signed  [{lang}] {dst}")
     finally:
         if session is not None:
             session.close()
@@ -359,8 +553,10 @@ def main() -> None:
     s = sub.add_parser("sign", help="sign PDFs (one PIN for the whole batch)")
     s.add_argument("pdf", nargs="+")
     s.add_argument("--out", required=True)
-    s.add_argument("--anchor", default="M.P.", help="text next to which the visible signature goes ('' = last page, bottom right)")
-    s.add_argument("--reason", default="Ponuda")
+    s.add_argument("--lang", choices=["auto", "hr", "en"], default="auto", help="stamp language: auto-detect from PDF (default), hr, or en")
+    s.add_argument("--anchor", default=None, help="text next to which the visible signature goes (default: signer Stamp/M.P. box, else 'M.P.', '' = bottom right)")
+    s.add_argument("--box", default=None, help="explicit signature box on last page: x1,y1,x2,y2 in PDF points")
+    s.add_argument("--reason", default=None, help="signature reason metadata (default: 'Qualified electronic signature' for en, 'Ponuda' for hr)")
     s.add_argument("--location", default="Rijeka")
     s.add_argument("--cert-label", default=None)
     s.add_argument("--tsa", default=None, help="RFC 3161 timestamp server URL (PAdES-B-T)")
