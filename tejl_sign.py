@@ -253,22 +253,31 @@ def make_signer_card(args):
     print(f"Token: {token.label.strip()} | signing as: {chosen['cert'].subject.human_friendly}")
     if token.flags & pkcs11.TokenFlag.PROTECTED_AUTHENTICATION_PATH:
         sys.exit("this card uses a PIN pad; PIN-pad signing is not supported yet")
-    pin = prompt_pin()
+    pin = prompt_pin(use_dialog=args.pin_dialog)
     return EoiSigner(token, chosen["id"], chosen["cert"], pin), None
 
 
-def prompt_pin() -> str:
-    """Read the eOI signing PIN from TTY, or via native macOS hidden dialog when non-interactive."""
+def prompt_pin(*, use_dialog: bool = False) -> str:
+    """Read the eOI signing PIN from TTY, or via native macOS hidden dialog."""
     prompt = "eOI signing PIN (kept in memory for this batch only, never stored): "
-    if sys.stdin.isatty():
+    if not use_dialog and sys.stdin.isatty():
         return getpass.getpass(prompt)
     if sys.platform == "darwin":
         script = (
+            'tell application "System Events" to activate\n'
             'text returned of (display dialog '
             '"Enter eOI signing PIN (kept in memory for this batch only, never stored):" '
             'default answer "" with hidden answer with title "tejl-sign")'
         )
         res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if res.returncode != 0 and "User canceled" not in res.stderr and "(-128)" not in res.stderr:
+            # Fallback without System Events activate in case Automation permission is denied
+            fallback = (
+                'text returned of (display dialog '
+                '"Enter eOI signing PIN (kept in memory for this batch only, never stored):" '
+                'default answer "" with hidden answer with title "tejl-sign")'
+            )
+            res = subprocess.run(["osascript", "-e", fallback], capture_output=True, text=True)
         if res.returncode != 0:
             sys.exit("signing cancelled (PIN dialog dismissed)")
         pin = res.stdout.rstrip("\r\n")
@@ -560,6 +569,7 @@ def main() -> None:
     s.add_argument("--location", default="Rijeka")
     s.add_argument("--cert-label", default=None)
     s.add_argument("--tsa", default=None, help="RFC 3161 timestamp server URL (PAdES-B-T)")
+    s.add_argument("--pin-dialog", action="store_true", help="prompt for eOI PIN in a native macOS hidden dialog")
     s.add_argument("--p12", default=None, help="test only: sign with a PKCS#12 file instead of the card")
     v = sub.add_parser("verify", help="validate signatures")
     v.add_argument("pdf", nargs="+")
