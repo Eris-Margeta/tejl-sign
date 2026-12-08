@@ -617,6 +617,7 @@ def _parse_box(spec: str | None) -> tuple[float, float, float, float] | None:
 def sign_one(signer, src: Path, dst: Path, args) -> str:
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
     from pyhanko.pdf_utils.layout import AxisAlignment, Margins, SimpleBoxLayoutRule
+    from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign import fields, signers
     from pyhanko.stamp import TextStampStyle
     from pyhanko.pdf_utils.images import PdfImage
@@ -638,7 +639,11 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
     )
     box_w = max(1.0, box[2] - box[0])
     box_h = max(1.0, box[3] - box[1])
-    field = "Signature" if lang == "en" else "Potpis"
+    lock = not args.no_lock
+    with src.open("rb") as chk:
+        prior_sigs = len(PdfFileReader(chk).embedded_signatures)
+    base_field = "Signature" if lang == "en" else "Potpis"
+    field = base_field if prior_sigs == 0 else f"{base_field}_{prior_sigs + 1}"
     reason = args.reason if args.reason is not None else (
         "Qualified electronic signature" if lang == "en" else "Ponuda"
     )
@@ -662,17 +667,23 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
         subfilter=fields.SigSeedSubFilter.PADES,
         md_algorithm="sha384",
         use_pades_lta=False,
+        certify=(lock and prior_sigs == 0),
+        docmdp_permissions=fields.MDPPerm.NO_CHANGES if lock else fields.MDPPerm.FILL_FORMS,
     )
     timestamper = None
     if args.tsa:
         from pyhanko.sign.timestamps import HTTPTimeStamper
         timestamper = HTTPTimeStamper(args.tsa)
+    sig_spec = fields.SigFieldSpec(
+        field,
+        on_page=page,
+        box=tuple(int(round(v)) for v in box),
+        field_mdp_spec=fields.FieldMDPSpec(fields.FieldMDPAction.ALL) if lock else None,
+        doc_mdp_update_value=fields.MDPPerm.NO_CHANGES if lock else None,
+    )
     with src.open("rb") as inf:
         w = IncrementalPdfFileWriter(inf)
-        fields.append_signature_field(
-            w,
-            sig_field_spec=fields.SigFieldSpec(field, on_page=page, box=tuple(int(round(v)) for v in box)),
-        )
+        fields.append_signature_field(w, sig_field_spec=sig_spec)
         pdf_signer = signers.PdfSigner(meta, signer=signer, stamp_style=style, timestamper=timestamper)
         tmp = dst.with_name(dst.name + ".part")
         try:
@@ -722,6 +733,30 @@ def load_roots(extra: list[str]):
     return roots
 
 
+def _is_sig_locked(sig) -> bool:
+    """Return True if the signature forbids future edits (DocMDP P=1 or FieldMDP /All P=1)."""
+    refs = sig.sig_object.get("/Reference") or []
+    for ref in refs:
+        obj = ref.get_object() if hasattr(ref, "get_object") else ref
+        method = str(obj.get("/TransformMethod", ""))
+        params = obj.get("/TransformParams")
+        if hasattr(params, "get_object"):
+            params = params.get_object()
+        if not params:
+            continue
+        p_val = params.get("/P")
+        if method == "/DocMDP" and p_val == 1:
+            return True
+        if method == "/FieldMDP" and str(params.get("/Action", "")) == "/All" and p_val == 1:
+            return True
+    lock = sig.sig_field.get("/Lock")
+    if lock is not None:
+        lobj = lock.get_object() if hasattr(lock, "get_object") else lock
+        if str(lobj.get("/Action", "")) == "/All" and lobj.get("/P") == 1:
+            return True
+    return False
+
+
 def cmd_verify(args) -> None:
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign.validation import validate_pdf_signature
@@ -739,8 +774,9 @@ def cmd_verify(args) -> None:
                 for s in sigs:
                     st = validate_pdf_signature(s, vc)
                     who = st.signing_cert.subject.human_friendly if st.signing_cert else "?"
-                    ok = st.intact and st.valid
-                    print(f"{'OK      ' if ok and st.trusted else 'INTACT  ' if ok else 'BROKEN  '} {p} | {who} | coverage={st.coverage.name} | trusted={st.trusted}")
+                    locked = _is_sig_locked(s)
+                    ok = st.intact and st.valid and (st.docmdp_ok is not False)
+                    print(f"{'OK      ' if ok and st.trusted else 'INTACT  ' if ok else 'BROKEN  '} {p} | {who} | coverage={st.coverage.name} | locked={locked} | trusted={st.trusted}")
                     bad += 0 if ok else 1
     sys.exit(1 if bad else 0)
 
@@ -760,6 +796,7 @@ def main() -> None:
     s.add_argument("--location", default="Rijeka")
     s.add_argument("--cert-label", default=None)
     s.add_argument("--tsa", default=None, help="RFC 3161 timestamp server URL (PAdES-B-T)")
+    s.add_argument("--no-lock", action="store_true", help="do not lock the PDF against further edits/signatures (default: locked with DocMDP P=1 + FieldMDP /All)")
     s.add_argument("--pin-dialog", action="store_true", help="prompt for eOI PIN in a native macOS hidden dialog")
     s.add_argument("--p12", default=None, help="test only: sign with a PKCS#12 file instead of the card")
     v = sub.add_parser("verify", help="validate signatures")

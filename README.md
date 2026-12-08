@@ -16,7 +16,10 @@ Batch PAdES signing of final PDFs with the Croatian eOI card through the Certili
   in the signer's signature column on two-column offers and agreements, else above `--anchor`
   (default `M.P.`), else bottom right of the last page. Output goes to a separate folder; sources
   are never overwritten.
-- Sign only final files: any later change breaks the signature (`verify` shows BROKEN).
+- Signed PDFs are **locked against further edits** by default (`DocMDP P=1 / NO_CHANGES`
+  certification + `FieldMDP /Lock /All`); any later change breaks the signature (`verify` shows
+  `BROKEN` and prints `locked=True` when locked). Pass `--no-lock` only when another party still
+  needs to add a digital countersignature afterwards.
 
 ```
 uv run tejl_sign.py list
@@ -25,8 +28,8 @@ uv run tejl_sign.py verify "path/to/signed/*.pdf"
 ```
 
 Options: `--lang {auto,hr,en}`, `--anchor TEXT`, `--box x1,y1,x2,y2`, `--reason`, `--cert-label`,
-`--tsa URL` (RFC 3161 timestamp, PAdES-B-T), `--p12 FILE` (tests only, marks the stamp TESTNI /
-TEST), `verify --online` (OCSP/CRL).
+`--no-lock`, `--pin-dialog`, `--tsa URL` (RFC 3161 timestamp, PAdES-B-T), `--p12 FILE` (tests
+only, marks the stamp TESTNI / TEST), `verify --online` (OCSP/CRL).
 
 Tested 24.11.2026 with a throwaway test certificate: sign + verify OK, one flipped byte → BROKEN.
 Real card 24.11.2026 (AkdEidGen2, ECDSA P-384): 4 bid PDFs signed, verify OK, trusted. The middleware drops the login before C_SignInit and logs out after each signature, so each document is signed in its own fresh logged-in session.
