@@ -29,14 +29,17 @@ from __future__ import annotations
 import argparse
 import getpass
 import glob
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
 
 DEFAULT_LIB = "/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib"
 CA_DIR = "/Applications/CertiliaMiddleware.app/Contents/certificates"
-BOX_W, BOX_H = 220, 36  # points
+BOX_W, BOX_H = 236, 72  # points
 FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"  # has Croatian glyphs (č ć đ š ž)
+FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+FONT_MONO = "/System/Library/Fonts/Supplemental/Courier New Bold.ttf"
 
 _EN_WORDS = {
     "the", "and", "of", "to", "in", "for", "this", "is", "with", "under",
@@ -104,11 +107,14 @@ def _find_signer_stamp_box(page, signer_cn: str) -> tuple[float, float, float, f
         if above and below:
             top = max(above, key=lambda r: r.y1)
             bot = min(below, key=lambda r: r.y0)
-            x1 = max(top.x0, bot.x0) + 1.5
-            x2 = min(top.x1, bot.x1) - 1.5
-            y1 = h - bot.y0 + 1.5
-            y2 = h - top.y1 - 1.5
-            if x2 - x1 >= 120 and y2 - y1 >= 22:
+            x1 = max(top.x0, bot.x0)
+            x2 = min(top.x1, bot.x1)
+            y1 = h - bot.y0
+            # Span from the bottom of the Stamp box up to just below the signer's name line,
+            # cleanly replacing the empty "Date and signature" + "Stamp" placeholder block.
+            max_y2 = h - nr.y1 - 5.0
+            y2 = min(max_y2, y1 + BOX_H)
+            if x2 - x1 >= 150 and y2 - y1 >= 52:
                 return (x1, y1, x2, y2)
         x1 = min(nr.x0, page.rect.width - BOX_W - 20)
         yb = h - sr.y1 - 10
@@ -352,20 +358,91 @@ def signer_name(signer) -> str:
     return cn
 
 
-def _fit_font(draw, text: str, max_w: float, start_px: float, min_px: float):
+def extract_cert_info(cert, doc_sha256: str) -> dict[str, str]:
+    """Extract structured X.509 certificate metadata for the visible seal and QR payload."""
+    subj = cert.subject.native
+    iss = cert.issuer.native
+    cn = subj.get("common_name") or cert.subject.human_friendly
+    serial_id = subj.get("serial_number") or ""
+    oib = serial_id.removeprefix("PNOHR-") if serial_id.startswith("PNOHR-") else ""
+    iss_org = iss.get("organization_name") or ""
+    iss_cn = iss.get("common_name") or ""
+    iss_c = iss.get("country_name") or ""
+    if iss_org and iss_cn and iss_cn != iss_org:
+        issuer = f"{iss_org} · {iss_cn}"
+    else:
+        issuer = iss_org or iss_cn or cert.issuer.human_friendly
+    if iss_c:
+        issuer = f"{issuer} ({iss_c})"
+
+    val = cert["tbs_certificate"]["validity"]
+    not_before = val["not_before"].native
+    not_after = val["not_after"].native
+    cert_serial = format(cert.serial_number, "X")
+    pub = cert.public_key
+    alg = pub.algorithm.upper()
+    bits = getattr(pub, "bit_size", None)
+    if alg == "EC" and bits:
+        algo_str = f"ECDSA P-{bits}"
+    elif bits:
+        algo_str = f"{alg}-{bits}"
+    else:
+        algo_str = alg
+
+    return {
+        "cn": cn,
+        "serial_id": serial_id,
+        "oib": oib,
+        "issuer": issuer,
+        "cert_serial": cert_serial,
+        "valid_from_en": not_before.strftime("%d.%m.%Y"),
+        "valid_to_en": not_after.strftime("%d.%m.%Y"),
+        "valid_from_hr": not_before.strftime("%d.%m.%Y."),
+        "valid_to_hr": not_after.strftime("%d.%m.%Y."),
+        "algo": algo_str,
+        "cert_fp": cert.sha256.hex()[:16].upper(),
+        "doc_sha256": doc_sha256.upper(),
+    }
+
+
+def _fit_font(draw, text: str, max_w: float, start_px: float, min_px: float, font_path: str = FONT):
     from PIL import ImageFont
 
     size = start_px
     while size > min_px:
-        font = ImageFont.truetype(FONT, int(round(size)))
+        font = ImageFont.truetype(font_path, int(round(size)))
         if draw.textlength(text, font=font) <= max_w:
             return font
         size -= 2
-    return ImageFont.truetype(FONT, int(round(min_px)))
+    return ImageFont.truetype(font_path, int(round(min_px)))
+
+
+def _render_qr_pil(payload: str, size_px: int, dark: tuple[int, int, int]):
+    import segno
+    from PIL import Image, ImageDraw
+
+    qr = segno.make(payload, error="m")
+    mat = list(qr.matrix)
+    n = len(mat)
+    border = 2  # quiet zone modules
+    total = n + 2 * border
+    cell = max(1, size_px // total)
+    actual = cell * total
+    qr_img = Image.new("RGB", (size_px, size_px), "white")
+    draw = ImageDraw.Draw(qr_img)
+    ox = (size_px - actual) // 2
+    oy = (size_px - actual) // 2
+    for r, row in enumerate(mat):
+        for c, bit in enumerate(row):
+            if bit:
+                x0 = ox + (c + border) * cell
+                y0 = oy + (r + border) * cell
+                draw.rectangle((x0, y0, x0 + cell - 1, y0 + cell - 1), fill=dark)
+    return qr_img
 
 
 def stamp_image(
-    name: str,
+    cert_info: dict[str, str],
     location: str,
     qualified: bool,
     *,
@@ -373,46 +450,158 @@ def stamp_image(
     box_w: float = BOX_W,
     box_h: float = BOX_H,
 ):
-    """Visible stamp as a high-resolution image (exact Croatian/English glyphs, no PDF font issues)."""
+    """Official eIDAS / Certilia-style visible signature block with QR code and certificate data."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
 
-    scale = 8  # px per point
+    scale = 8  # 576 DPI (px per point)
     w_px = int(round(box_w * scale))
     h_px = int(round(box_h * scale))
-    img = Image.new("RGB", (w_px, h_px), "white")
+    s = scale
+
+    # TEJL brand palette (from house.css) + verified emerald seal
+    ink = (29, 21, 64)        # #1d1540
+    ink2 = (74, 67, 112)      # #4a4370
+    soft = (247, 246, 251)    # #f7f6fb
+    line_col = (214, 210, 228)
+    hdr_bg = ink if qualified else (153, 27, 27)
+    badge_green = (22, 163, 74) if qualified else (234, 88, 12)
+    tag_col = (199, 194, 224) if qualified else (254, 202, 202)
+
+    img = Image.new("RGB", (w_px, h_px), soft)
     d = ImageDraw.Draw(img)
 
-    # Scale typography proportionally when placed inside shorter template Stamp boxes (~28-30 pt)
-    k = min(1.0, box_h / BOX_H)
-    pad_x = 4 * scale
-    max_w = w_px - 2 * pad_x
-
     tz = ZoneInfo("Europe/Zagreb")
+    now_dt = datetime.now(tz)
+    loc_str = f"{location}, HR" if "," not in location and location.lower() in {"rijeka", "čavle", "cavle", "zagreb", "split", "osijek", "zadar", "pula"} else location
+
     if lang == "en":
-        header = "Digitally signed by:"
-        now = datetime.now(tz).strftime("%d.%m.%Y %H:%M %Z")
-        tail = " · qualified e-signature (eOI)" if qualified else " · TEST signature"
+        now_str = now_dt.strftime("%d.%m.%Y %H:%M:%S %Z")
+        hdr_title = "QUALIFIED ELECTRONIC SIGNATURE · EU eIDAS" if qualified else "TEST ELECTRONIC SIGNATURE · NOT QUALIFIED"
+        hdr_tag = "eOI · PAdES" if qualified else "TEST"
+        rows = [
+            ("Date:", f"{now_str} · {loc_str}", FONT_BOLD, ink),
+            ("Subject ID:", f"{cert_info['serial_id']}" + (f" (OIB {cert_info['oib']})" if cert_info["oib"] else ""), FONT, ink),
+            ("Issuer (CA):", cert_info["issuer"], FONT, ink2),
+            ("Cert S/N:", cert_info["cert_serial"], FONT_MONO, ink2),
+            ("Validity:", f"{cert_info['valid_from_en']} – {cert_info['valid_to_en']} · {cert_info['algo']}", FONT, ink2),
+        ]
+        qr_lines = [
+            "QUALIFIED ELECTRONIC SIGNATURE (EU eIDAS / eOI)" if qualified else "TEST ELECTRONIC SIGNATURE",
+            f"Signer: {cert_info['cn']}",
+            f"ID: {cert_info['serial_id'] or 'N/A'}",
+            f"Date: {now_str}",
+            f"Location: {loc_str}",
+            f"Issuer: {cert_info['issuer']}",
+            f"Cert S/N: {cert_info['cert_serial']}",
+            f"Valid: {cert_info['valid_from_en']} - {cert_info['valid_to_en']} ({cert_info['algo']})",
+            f"Doc SHA-256: {cert_info['doc_sha256'][:24]}",
+        ]
     else:
-        header = "Elektronički potpisao/la:"
-        now = datetime.now(tz).strftime("%d.%m.%Y. %H:%M %Z")
-        tail = " · kvalificirani e-potpis (eOI)" if qualified else " · TESTNI potpis"
-    footer = f"{location}, {now}{tail}"
+        now_str = now_dt.strftime("%d.%m.%Y. %H:%M:%S %Z")
+        hdr_title = "KVALIFICIRANI ELEKTRONIČKI POTPIS · EU eIDAS" if qualified else "TESTNI ELEKTRONIČKI POTPIS · NIJE KVALIFICIRAN"
+        hdr_tag = "eOI · PAdES" if qualified else "TEST"
+        rows = [
+            ("Datum:", f"{now_str} · {loc_str}", FONT_BOLD, ink),
+            ("ID / OIB:", f"{cert_info['serial_id']}" + (f" (OIB {cert_info['oib']})" if cert_info["oib"] else ""), FONT, ink),
+            ("Izdavatelj:", cert_info["issuer"], FONT, ink2),
+            ("Ser. br.:", cert_info["cert_serial"], FONT_MONO, ink2),
+            ("Vrijedi:", f"{cert_info['valid_from_hr']} – {cert_info['valid_to_hr']} · {cert_info['algo']}", FONT, ink2),
+        ]
+        qr_lines = [
+            "KVALIFICIRANI ELEKTRONIČKI POTPIS (EU eIDAS / eOI)" if qualified else "TESTNI ELEKTRONIČKI POTPIS",
+            f"Potpisnik: {cert_info['cn']}",
+            f"ID: {cert_info['serial_id'] or 'N/A'}",
+            f"Datum: {now_str}",
+            f"Mjesto: {loc_str}",
+            f"Izdavatelj: {cert_info['issuer']}",
+            f"Ser. br.: {cert_info['cert_serial']}",
+            f"Vrijedi: {cert_info['valid_from_hr']} - {cert_info['valid_to_hr']} ({cert_info['algo']})",
+            f"Dok. SHA-256: {cert_info['doc_sha256'][:24]}",
+        ]
 
-    small_px = max(5.5, 7.0 * k) * scale
-    big_px = max(7.2, 9.0 * k) * scale
-    f_hdr = _fit_font(d, header, max_w, small_px, 4.5 * scale)
-    f_name = _fit_font(d, name, max_w, big_px, 5.5 * scale)
-    f_ftr = _fit_font(d, footer, max_w, small_px, 4.5 * scale)
+    # --- Top header bar ---
+    hdr_h = int(round(min(14.5 * s, h_px * 0.21)))
+    d.rectangle((0, 0, w_px - 1, hdr_h), fill=hdr_bg)
 
-    # Vertically center the 3 lines inside the box
-    y_hdr = int(round(h_px * 0.06))
-    y_name = int(round(h_px * 0.34))
-    y_ftr = int(round(h_px * 0.69))
-    d.text((pad_x, y_hdr), header, font=f_hdr, fill=(70, 70, 70))
-    d.text((pad_x, y_name), name, font=f_name, fill=(0, 0, 0))
-    d.text((pad_x, y_ftr), footer, font=f_ftr, fill=(70, 70, 70))
+    # Verified green circle + crisp vector checkmark
+    cr = int(round(hdr_h * 0.31))
+    cx = int(round(4.5 * s + cr))
+    cy = hdr_h // 2
+    d.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=badge_green)
+    chk_w = max(2, int(round(cr * 0.28)))
+    d.line(
+        [
+            (cx - int(cr * 0.45), cy + int(cr * 0.02)),
+            (cx - int(cr * 0.08), cy + int(cr * 0.38)),
+            (cx + int(cr * 0.50), cy - int(cr * 0.34)),
+        ],
+        fill="white",
+        width=chk_w,
+        joint="curve",
+    )
+
+    # Header tag on right & title on left
+    f_tag = ImageFont.truetype(FONT_BOLD, int(round(hdr_h * 0.37)))
+    tag_w = d.textlength(hdr_tag, font=f_tag)
+    tag_x = w_px - int(round(4.5 * s)) - tag_w
+    title_x = cx + cr + int(round(3.5 * s))
+    title_max_w = max(20, tag_x - title_x - int(round(4 * s)))
+    f_title = _fit_font(d, hdr_title, title_max_w, hdr_h * 0.43, hdr_h * 0.28, FONT_BOLD)
+    d.text((title_x, cy), hdr_title, font=f_title, fill="white", anchor="lm")
+    d.text((tag_x, cy), hdr_tag, font=f_tag, fill=tag_col, anchor="lm")
+
+    # --- Body area: Left QR code + vertical rule + Right certificate table ---
+    body_top = hdr_h + int(round(1.0 * s))
+    body_h = h_px - body_top - int(round(1.0 * s))
+
+    qr_pad = int(round(3.5 * s))
+    qr_size = min(body_h - 2 * qr_pad, int(round(box_h * 0.72 * s)))
+    qr_x = int(round(4.0 * s))
+    qr_y = body_top + (body_h - qr_size) // 2
+    qr_img = _render_qr_pil("\n".join(qr_lines), qr_size, ink)
+    img.paste(qr_img, (qr_x, qr_y))
+    d.rectangle((qr_x - 1, qr_y - 1, qr_x + qr_size, qr_y + qr_size), outline=line_col, width=max(1, s // 2))
+
+    div_x = qr_x + qr_size + int(round(4.0 * s))
+    d.line((div_x, body_top + qr_pad, div_x, h_px - qr_pad), fill=line_col, width=max(1, s // 2))
+
+    # --- Right column: Signer CN + hairline + structured certificate fields ---
+    tx = div_x + int(round(4.5 * s))
+    tr_pad = int(round(4.5 * s))
+    col_w = w_px - tx - tr_pad
+
+    # Signer Name (prominent bold)
+    name_y = body_top + int(round(2.6 * s))
+    f_name = _fit_font(d, cert_info["cn"], col_w, 8.2 * s, 5.8 * s, FONT_BOLD)
+    d.text((tx, name_y), cert_info["cn"], font=f_name, fill=ink)
+
+    # Hairline under signer name
+    rule_y = name_y + int(round(10.0 * s))
+    d.line((tx, rule_y, w_px - tr_pad, rule_y), fill=line_col, width=max(1, s // 2))
+
+    # Structured key-value certificate rows
+    rows_top = rule_y + int(round(2.4 * s))
+    rows_avail = (h_px - int(round(3.0 * s))) - rows_top
+    step_y = rows_avail / len(rows)
+
+    label_px = min(5.6 * s, step_y * 0.72)
+    f_lbl = ImageFont.truetype(FONT_BOLD, int(round(label_px)))
+    lbl_col_w = max(d.textlength(lbl, font=f_lbl) for lbl, _, _, _ in rows) + int(round(2.5 * s))
+    val_x = tx + lbl_col_w
+    val_max_w = max(20, (w_px - tr_pad) - val_x)
+
+    for idx, (lbl, val_txt, val_font_path, val_col) in enumerate(rows):
+        ry = int(round(rows_top + idx * step_y))
+        start_val_px = min(5.7 * s, step_y * 0.74) if val_font_path != FONT_MONO else min(5.2 * s, step_y * 0.70)
+        f_val = _fit_font(d, val_txt, val_max_w, start_val_px, 3.6 * s, val_font_path)
+        d.text((tx, ry), lbl, font=f_lbl, fill=ink2)
+        d.text((val_x, ry), val_txt, font=f_val, fill=val_col)
+
+    # Crisp outer card border
+    bw = max(2, int(round(0.9 * s)))
+    d.rectangle((0, 0, w_px - 1, h_px - 1), outline=hdr_bg, width=bw)
     return img
 
 
@@ -433,7 +622,9 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
     from pyhanko.pdf_utils.images import PdfImage
 
     lang = detect_lang(src) if args.lang == "auto" else args.lang
-    cn = signer_name(signer)
+    doc_sha256 = hashlib.sha256(src.read_bytes()).hexdigest()
+    info = extract_cert_info(signer.signing_cert, doc_sha256)
+    cn = info["cn"]
     explicit_box = _parse_box(args.box)
     anchor_explicit = args.anchor is not None
     anchor = args.anchor if anchor_explicit else "M.P."
@@ -455,7 +646,7 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
         stamp_text="",
         border_width=0,
         background=PdfImage(
-            stamp_image(cn, args.location, qualified=not args.p12, lang=lang, box_w=box_w, box_h=box_h)
+            stamp_image(info, args.location, qualified=not args.p12, lang=lang, box_w=box_w, box_h=box_h)
         ),
         background_layout=SimpleBoxLayoutRule(
             x_align=AxisAlignment.ALIGN_MIN,

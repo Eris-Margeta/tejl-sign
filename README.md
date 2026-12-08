@@ -10,9 +10,12 @@ Batch PAdES signing of final PDFs with the Croatian eOI card through the Certili
   certificates on the card.
 - Stamp language switches automatically between Croatian (`hr`) and English (`en`) based on the
   PDF's text (`--lang auto` by default; override with `--lang en` or `--lang hr`).
-- Each PDF gets a visible box inside the signer's `Stamp` / `M.P.` box (matching the signer's
-  column on two-column offers and agreements), else above `--anchor` (default `M.P.`), else bottom
-  right of the last page. Output goes to a separate folder; sources are never overwritten.
+- Each PDF gets a visible eIDAS / Certilia-style signature seal with a scannable QR code and full
+  X.509 certificate metadata (signer CN, Subject ID / OIB, signing date & time, location, issuer
+  CA, certificate serial number, validity period, algorithm, and document SHA-256), placed cleanly
+  in the signer's signature column on two-column offers and agreements, else above `--anchor`
+  (default `M.P.`), else bottom right of the last page. Output goes to a separate folder; sources
+  are never overwritten.
 - Sign only final files: any later change breaks the signature (`verify` shows BROKEN).
 
 ```
