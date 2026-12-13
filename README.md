@@ -46,19 +46,33 @@
 - **Certilia Signer**: used to activate and manage the card's certificates.
 
   Both Certilia apps are available from [certilia.com](https://www.certilia.com/).
-- [uv](https://docs.astral.sh/uv/) (`brew install uv`); it installs Python 3.12 automatically.
+- To build from source: [uv](https://docs.astral.sh/uv/) (`brew install uv`); it installs Python
+  3.12 automatically. The downloadable app needs nothing else.
 
 You can try everything except qualified signing without a card, using a test PKCS#12 certificate.
 
 ## Install
 
+**Download** the latest `Tejl-Sign-…-macOS-arm64.dmg` from
+[Releases](https://github.com/Eris-Margeta/tejl-sign/releases/latest), open it and drag
+**Tejl Sign** into **Applications**. The app is signed with a Developer ID and notarized by Apple,
+and it bundles everything it needs except the Certilia apps. Builds are for Apple Silicon.
+
+The bundled app also works as the MCP server and the command line:
+
+```bash
+"/Applications/Tejl Sign.app/Contents/MacOS/Tejl Sign" mcp            # MCP server (stdio)
+"/Applications/Tejl Sign.app/Contents/MacOS/Tejl Sign" cli verify *.pdf
+```
+
+**From source** (needs [uv](https://docs.astral.sh/uv/)):
+
 ```bash
 git clone https://github.com/Eris-Margeta/tejl-sign.git
 cd tejl-sign
-./scripts/make-mac-app.sh
+./scripts/make-mac-app.sh        # builds ~/Applications/Tejl Sign.app, running from this checkout
 ```
 
-That builds **Tejl Sign.app** in `~/Applications`; open it from Finder, Spotlight or the Dock.
 You can also run the app straight from the repo with `uv run tejl-sign-app [file.pdf …]`.
 
 ## Using the app
@@ -83,11 +97,10 @@ that never appeared in that font falls back to Arial / Times New Roman, and the 
 ## Claude and Codex (MCP)
 
 In the app, open **AI connections** and click *Connect* for Claude Code, Claude Desktop or Codex.
-For any other MCP client, run the server over stdio:
-
-```bash
-uv --directory /path/to/tejl-sign run --quiet tejl-sign-mcp
-```
+Move the app to Applications first, so the connection keeps pointing at it.
+For any other MCP client, the tab shows the exact server command; it is
+`"/Applications/Tejl Sign.app/Contents/MacOS/Tejl Sign" mcp` for the downloaded app, or
+`uv --directory /path/to/tejl-sign run --quiet tejl-sign-mcp` from source.
 
 Tools: `get_settings`, `list_card`, `pdf_info`, `preview_placement` (page image with the seal
 outline), `sign_pdfs`, `verify_pdfs`, `signature_status`, `unlock_pdf`. Arguments you leave out
@@ -126,6 +139,18 @@ uv sync
 uv run pytest            # uses a throwaway test certificate; no card needed
 uvx ruff check src scripts tests
 uv run python scripts/make-icon.py   # regenerate assets/icon.png and the .icns
+```
+
+### Releasing
+
+`scripts/build-release.sh` builds the standalone app with PyInstaller, signs every binary with
+the hardened runtime and your **Developer ID Application** certificate, notarizes and staples the
+app and the DMG, and writes `dist/Tejl-Sign-<version>-macOS-<arch>.dmg`. The script's header
+lists the one-time setup (certificate and `notarytool` credentials). `--adhoc` makes an unsigned
+local test build; CI builds one on every push. Then:
+
+```bash
+gh release create v0.1.0 dist/Tejl-Sign-0.1.0-macOS-arm64.dmg* --title "Tejl Sign 0.1.0" --generate-notes
 ```
 
 Settings live in `~/Library/Application Support/tejl-sign/settings.json` (override the folder

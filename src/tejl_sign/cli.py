@@ -52,7 +52,7 @@ def cmd_sign(args) -> None:
         reason=args.reason or "",
         cert_label=args.cert_label or "",
         tsa=args.tsa or "",
-        out_dir=args.out,
+        out_dir=args.out or "",
         lib=args.lib,
     )
     if args.box:
@@ -99,7 +99,7 @@ def main() -> None:
     sub.add_parser("list", help="show readers, card and certificates")
     s = sub.add_parser("sign", help="sign PDFs (one PIN for the whole batch)")
     s.add_argument("pdf", nargs="+")
-    s.add_argument("--out", required=True)
+    s.add_argument("--out", default=None, help="output folder (default: a 'signed' folder next to each PDF)")
     s.add_argument("--lang", choices=list(core.LANGS), default="auto", help="stamp language: auto-detect from PDF (default), hr, or en")
     s.add_argument("--anchor", default=None, help="text next to which the visible signature goes (default: signer Stamp/M.P. box, else 'M.P.', '' = bottom right)")
     s.add_argument("--box", default=None, help="explicit signature box on last page: x1,y1,x2,y2 in PDF points")

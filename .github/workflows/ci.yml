@@ -45,3 +45,24 @@ jobs:
           uv run python scripts/make-icon.py
           ./scripts/make-mac-app.sh "$RUNNER_TEMP"
           test -f "$RUNNER_TEMP/Tejl Sign.app/Contents/Resources/TejlSign.icns"
+
+  package:
+    name: standalone app (ad-hoc signed DMG)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - run: scripts/build-release.sh --adhoc
+      - name: Smoke test the bundled app
+        run: |
+          B="dist/Tejl Sign.app/Contents/MacOS/Tejl Sign"
+          "$B" cli --help
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            | "$B" mcp | grep -q '"tejl-sign"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tejl-Sign-unsigned-dmg
+          path: dist/*.dmg
+          retention-days: 14

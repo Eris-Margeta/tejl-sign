@@ -13,8 +13,18 @@ PROJECT_DIR = Path(__file__).resolve().parents[2]
 
 
 def server_command() -> tuple[str, list[str]]:
+    if getattr(sys, "frozen", False):  # running from the bundled Tejl Sign.app
+        return sys.executable, ["mcp"]
     uv = shutil.which("uv") or next((p for p in ("/opt/homebrew/bin/uv", "/usr/local/bin/uv", str(Path.home() / ".local/bin/uv")) if Path(p).exists()), "uv")
     return uv, ["--directory", str(PROJECT_DIR), "run", "--quiet", "tejl-sign-mcp"]
+
+
+def _not_installed() -> str | None:
+    """The bundled app must sit at a stable path before an AI client can be pointed at it."""
+    exe = sys.executable if getattr(sys, "frozen", False) else ""
+    if "/AppTranslocation/" in exe or exe.startswith("/Volumes/"):
+        return "move Tejl Sign to the Applications folder first, open it from there, then connect"
+    return None
 
 
 def _find(cli: str) -> str | None:
@@ -35,6 +45,8 @@ def claude_code_status() -> str:
 
 
 def connect_claude_code() -> str:
+    if msg := _not_installed():
+        return msg
     cli = _find("claude")
     if not cli:
         return "Claude Code CLI not found (install it, then try again)"
@@ -61,6 +73,8 @@ def claude_desktop_status() -> str:
 
 
 def connect_claude_desktop() -> str:
+    if msg := _not_installed():
+        return msg
     p = claude_desktop_config()
     if not p.parent.exists():
         return "Claude Desktop not found"
@@ -91,6 +105,8 @@ def codex_status() -> str:
 
 
 def connect_codex() -> str:
+    if msg := _not_installed():
+        return msg
     cmd, args = server_command()
     # Written directly (not `codex mcp add`) so the long PIN wait gets a generous tool timeout.
     p = codex_config()

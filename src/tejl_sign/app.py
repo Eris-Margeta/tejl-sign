@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import queue
+import shlex
 import subprocess
 import sys
 import threading
@@ -25,7 +26,8 @@ class App:
     def __init__(self, root: tk.Tk, files: list[str]):
         self.root = root
         root.title("Tejl Sign")
-        icon = Path(__file__).resolve().parents[2] / "assets" / "icon.png"
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        icon = base / "assets" / "icon.png"
         if icon.exists():
             try:
                 self._icon = tk.PhotoImage(file=str(icon)).subsample(4, 4)
@@ -228,7 +230,7 @@ class App:
         cmd, args = connect.server_command()
         ttk.Label(tab, text="Server command (for any other MCP client):").pack(anchor="w", padx=12)
         e = ttk.Entry(tab, width=110)
-        e.insert(0, " ".join([cmd, *args]))
+        e.insert(0, shlex.join([cmd, *args]))
         e.configure(state="readonly")
         e.pack(anchor="w", padx=12, pady=(2, 8))
         ttk.Label(tab, text=f"Saved settings: {settings_path()}", foreground="gray").pack(anchor="w", padx=12)
