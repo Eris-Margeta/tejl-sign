@@ -92,7 +92,7 @@ class App:
                   foreground="gray").pack(anchor="w", padx=PAD, pady=(0, PAD))
 
         # center: preview
-        mid = ttk.LabelFrame(tab, text="Preview  (drag on the page to place the seal · ✎ Edit text: click any text to change it)")
+        mid = ttk.LabelFrame(tab, text="Preview  (click where the seal's top-left corner goes · ✎ Edit text: click any text to change it)")
         mid.grid(row=0, column=1, sticky="nsew")
         mid.rowconfigure(1, weight=1)
         mid.columnconfigure(0, weight=1)
@@ -371,9 +371,13 @@ class App:
         w = max(200, self.canvas.winfo_width() - 20)
         pw, ph = info["page_sizes_pt"][self.preview_page]
         max_px = int(min(h * max(pw, ph) / ph, w * max(pw, ph) / pw))
-        png, self.preview_scale, _ = core.render_preview(src, self.preview_page, draw_box, max_px=max_px)
+        png, self.preview_scale, _ = core.render_preview(src, self.preview_page, None, max_px=max_px)
+        self.page_pt = (pw, ph)
         self.preview_img = tk.PhotoImage(data=base64.b64encode(png).decode())
         self.canvas.create_image(10, 10, anchor="nw", image=self.preview_img)
+        if draw_box is not None:
+            x1, y1, x2, y2 = draw_box  # PDF space (origin bottom-left) -> top-left page coordinates
+            self._draw_seal_outline(x1, ph - y2, x2 - x1, y2 - y1)
         self.page_label.configure(text=f"page {self.preview_page + 1} / {n}")
         self.spans = []
         if self.edit_mode.get():
@@ -390,41 +394,63 @@ class App:
         self.preview_page += step
         self._render_preview()
 
+    def _draw_seal_outline(self, x: float, y: float, w: float, h: float, tag: str = "seal"):
+        """Red dashed outline of the full seal; x/y = its top-left corner in page points."""
+        sc = self.preview_scale
+        cx, cy = 10 + x * sc, 10 + y * sc
+        self.canvas.delete(tag)
+        self.canvas.create_rectangle(cx, cy, cx + w * sc, cy + h * sc, outline="#dc2626", width=2,
+                                     dash=(6, 4), tags=tag)
+        self.canvas.create_line(cx - 7, cy, cx + 7, cy, fill="#dc2626", width=2, tags=tag)  # corner cross
+        self.canvas.create_line(cx, cy - 7, cx, cy + 7, fill="#dc2626", width=2, tags=tag)
+        self.canvas.create_text(cx + 4, cy + 4, anchor="nw", text="potpis / signature", fill="#dc2626",
+                                font=("", 10), tags=tag)
+
+    def _seal_size(self) -> tuple[float, float]:
+        try:
+            w, h = float(self.v["width"].get()), float(self.v["height"].get())
+        except ValueError:
+            w, h = core.BOX_W, core.BOX_H
+        return max(w, core.MIN_W), max(h, core.MIN_H)
+
+    def _corner_at(self, ev) -> tuple[float, float]:
+        """Top-left corner (page points) for a pointer position, kept so the whole seal fits."""
+        w, h = self._seal_size()
+        pw, ph = getattr(self, "page_pt", (595.0, 842.0))
+        s = self.preview_scale
+        x = min(max(0.0, (ev.x - 10) / s), pw - w)
+        y = min(max(0.0, (ev.y - 10) / s), ph - h)
+        return x, y
+
     def _drag_start(self, ev):
         if self._current() is None:
             return
         if self.edit_mode.get():
             self._pick_span(ev)
             return
-        self._drag = (ev.x, ev.y)
-        self.canvas.delete("drag")
+        self._drag = True
+        self.canvas.delete("seal")
+        self._drag_move(ev)
 
     def _drag_move(self, ev):
+        # the pointer is the seal's top-left corner; the outline shows the full seal while moving
         if not self._drag:
             return
-        self.canvas.delete("drag")
-        self.canvas.create_rectangle(*self._drag, ev.x, ev.y, outline="#16a34a", width=2, tags="drag")
+        x, y = self._corner_at(ev)
+        self._draw_seal_outline(x, y, *self._seal_size())
 
     def _drag_end(self, ev):
         if not self._drag:
             return
-        (x0, y0), self._drag = self._drag, None
-        s = self.preview_scale
-        x1, x2 = sorted(((x0 - 10) / s, (ev.x - 10) / s))
-        y1, y2 = sorted(((y0 - 10) / s, (ev.y - 10) / s))
-        if x2 - x1 < 20 or y2 - y1 < 10:  # a click: keep the current size, move the seal there
-            try:
-                w, h = float(self.v["width"].get()), float(self.v["height"].get())
-            except ValueError:
-                w, h = core.BOX_W, core.BOX_H
-            x2, y2 = x1 + max(w, core.MIN_W), y1 + max(h, core.MIN_H)
+        self._drag = None
+        x, y = self._corner_at(ev)
+        w, h = self._seal_size()
         self.v["placement"].set("exact")
         self.v["page"].set(str(self.preview_page + 1))
-        self.v["x"].set(f"{x1:.0f}")
-        self.v["y"].set(f"{y1:.0f}")
-        # never smaller than readable; a small drag still sets the top-left corner
-        self.v["width"].set(f"{max(core.MIN_W, x2 - x1):.0f}")
-        self.v["height"].set(f"{max(core.MIN_H, y2 - y1):.0f}")
+        self.v["x"].set(f"{x:.0f}")
+        self.v["y"].set(f"{y:.0f}")
+        self.v["width"].set(f"{w:.0f}")
+        self.v["height"].set(f"{h:.0f}")
         self.v["visible"].set(True)
 
     # ---------- text editing ----------

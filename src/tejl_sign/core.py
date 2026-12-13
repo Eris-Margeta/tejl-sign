@@ -119,6 +119,9 @@ class SignOptions:
             v = getattr(self, name)
             if isinstance(v, str):
                 setattr(self, name, v.strip().lower() in {"1", "true", "yes", "on"})
+        self.location = str(self.location or "").strip()
+        if not self.location:
+            raise SignError("location is required: every signature states where it was signed (e.g. Rijeka)")
         if self.signature not in SIGNATURE_KINDS:
             raise SignError(f"signature must be one of {SIGNATURE_KINDS}, got {self.signature!r}")
         if self.signature == "test" and not self.p12_path:
@@ -290,7 +293,7 @@ def render_preview(pdf_path: Path, page_index: int, box=None, *, max_px: int = 9
         if box is not None:
             x1, y1, x2, y2 = box
             rect = fitz.Rect(x1, h - y2, x2, h - y1)
-            page.draw_rect(rect, color=(0.08, 0.64, 0.29), fill=(0.08, 0.64, 0.29), fill_opacity=0.18, width=1.5)
+            page.draw_rect(rect, color=(0.86, 0.15, 0.15), width=1.5, dashes="[6 4] 0")
         png = page.get_pixmap(matrix=fitz.Matrix(scale, scale)).tobytes("png")
         return png, scale, (w, h)
     finally:
@@ -636,8 +639,8 @@ def stamp_image(
         now_str = now_dt.strftime("%d.%m.%Y %H:%M:%S %Z")
         hdr_title = "QUALIFIED ELECTRONIC SIGNATURE · EU eIDAS" if qualified else "TEST ELECTRONIC SIGNATURE · NOT QUALIFIED"
         hdr_tag = "eOI · PAdES" if qualified else "TEST"
+        place_line = f"Place: {loc_str}   ·   Time: {now_str}"
         rows = [
-            ("Date:", f"{now_str} · {loc_str}", FONT_BOLD, ink),
             ("Subject ID:", f"{cert_info['serial_id']}" + (f" (OIB {cert_info['oib']})" if cert_info["oib"] else ""), FONT, ink),
             ("Issuer (CA):", cert_info["issuer"], FONT, ink2),
             ("Cert S/N:", cert_info["cert_serial"], FONT_MONO, ink2),
@@ -658,8 +661,8 @@ def stamp_image(
         now_str = now_dt.strftime("%d.%m.%Y. %H:%M:%S %Z")
         hdr_title = "KVALIFICIRANI ELEKTRONIČKI POTPIS · EU eIDAS" if qualified else "TESTNI ELEKTRONIČKI POTPIS · NIJE KVALIFICIRAN"
         hdr_tag = "eOI · PAdES" if qualified else "TEST"
+        place_line = f"Mjesto: {loc_str}   ·   Vrijeme: {now_str}"
         rows = [
-            ("Datum:", f"{now_str} · {loc_str}", FONT_BOLD, ink),
             ("ID / OIB:", f"{cert_info['serial_id']}" + (f" (OIB {cert_info['oib']})" if cert_info["oib"] else ""), FONT, ink),
             ("Izdavatelj:", cert_info["issuer"], FONT, ink2),
             ("Ser. br.:", cert_info["cert_serial"], FONT_MONO, ink2),
@@ -733,8 +736,16 @@ def stamp_image(
     f_name = _fit_font(d, cert_info["cn"], col_w, 8.2 * s, 5.8 * s, FONT_BOLD)
     d.text((tx, name_y), cert_info["cn"], font=f_name, fill=ink)
 
-    # Hairline under signer name
-    rule_y = name_y + int(round(10.0 * s))
+    # Place and time of signing: always shown, on its own highlighted line
+    place_y = name_y + int(round(10.2 * s))
+    place_h = int(round(8.2 * s))
+    d.rectangle((tx - int(round(1.5 * s)), place_y, w_px - tr_pad + int(round(1.5 * s)), place_y + place_h),
+                fill=(232, 229, 245))
+    f_place = _fit_font(d, place_line, col_w - int(round(1 * s)), 6.4 * s, 3.8 * s, FONT_BOLD)
+    d.text((tx, place_y + place_h // 2), place_line, font=f_place, fill=ink, anchor="lm")
+
+    # Hairline under signer name + place/time
+    rule_y = place_y + place_h + int(round(1.6 * s))
     d.line((tx, rule_y, w_px - tr_pad, rule_y), fill=line_col, width=max(1, s // 2))
 
     # Structured key-value certificate rows

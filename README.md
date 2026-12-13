@@ -31,7 +31,9 @@ uv run tejl-sign-app [file.pdf…] # or run it straight from the repo
 Add PDFs, choose **what kind of signature** (qualified eOI card with PIN, or test PKCS#12; visible
 seal or invisible; locked or open for countersigning; seal language) and **where to sign**:
 automatic (signer's Stamp / M.P. box), next to a text, a page corner, or an exact position (page,
-X/Y from the top-left in points, W/H). Drag on the preview to set an exact position. *Save as
+X/Y from the top-left in points, W/H). Click on the preview to put the seal's top-left corner there;
+a red dashed outline shows where the full seal will be. Every seal states the place (location is
+required) and the date and time of signing on its own highlighted line. *Save as
 default* stores the settings in `~/Library/Application Support/tejl-sign/settings.json`; the MCP
 server uses the same defaults.
 
