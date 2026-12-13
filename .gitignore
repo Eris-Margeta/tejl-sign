@@ -8,3 +8,6 @@ unlocked/
 .pytest_cache/
 .ruff_cache/
 *.part
+build/
+dist/
+build.log

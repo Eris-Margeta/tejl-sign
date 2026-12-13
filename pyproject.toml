@@ -55,6 +55,9 @@ ignore = ["E501", "B008"]
 testpaths = ["tests"]
 
 [dependency-groups]
+build = [
+    "pyinstaller>=6.10",
+]
 dev = [
     "pytest>=9.2.0",
 ]
