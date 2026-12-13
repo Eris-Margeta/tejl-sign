@@ -1,13 +1,14 @@
 [project]
 name = "tejl-sign"
 version = "0.1.0"
-description = "Add your description here"
+description = "PAdES signing of PDFs with the Croatian eOI card: CLI, desktop app and MCP server"
 readme = "README.md"
 authors = [
     { name = "Eris Margeta", email = "eris.margeta@gmail.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "mcp>=1.20",
     "pyhanko-cli>=0.6.0",
     "pyhanko[image-support,opentype,pkcs11]>=0.38.2",
     "pymupdf>=2.1",
@@ -15,7 +16,9 @@ dependencies = [
 ]
 
 [project.scripts]
-tejl-sign = "tejl_sign:main"
+tejl-sign = "tejl_sign.cli:main"
+tejl-sign-app = "tejl_sign.app:main"
+tejl-sign-mcp = "tejl_sign.mcp_server:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

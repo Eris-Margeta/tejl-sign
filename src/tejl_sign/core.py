@@ -1,45 +1,140 @@
-#!/usr/bin/env python3
-"""tejl-sign: batch PAdES signing of final PDFs with the Croatian eOI card (Certilia).
+"""tejl-sign core: PAdES signing of final PDFs with the Croatian eOI card (Certilia).
 
-What it does
-  list    show readers/tokens and the certificates on the card; marks the signing
-          (non-repudiation) certificate, which is the qualified one on eOI.
-  sign    sign one or more PDFs in one card session: the PIN is asked once (typed by
-          the owner in the terminal, never stored, never logged); each PDF gets a
-          visible signature box next to an anchor text (default "M.P.") or, if the
-          anchor is absent, at the bottom right of the last page.
-  verify  validate signatures in PDFs (integrity, coverage, signer) against the
-          Certilia CA certificates shipped with the middleware.
+Shared by the CLI (`tejl-sign`), the desktop app (`tejl-sign-app`) and the MCP server
+(`tejl-sign-mcp`). Nothing here prints to stdout (the MCP server speaks JSON-RPC there);
+progress goes through a `log` callback and failures raise `SignError`.
 
 Design notes
   - Signing happens only on final PDFs: any later change invalidates the signature.
   - The card holds two certificates (authentication and signing). We pick the one
     whose KeyUsage contains non-repudiation (contentCommitment); that is the
-    qualified signing certificate. Override with --cert-label if needed.
+    qualified signing certificate. Override with `cert_label` if needed.
   - A PIN can never be automated: qualified signatures require the signer's own act.
-  - --p12 signs with a PKCS#12 file instead of the card (for tests only).
-
-Usage
-  uv run tejl_sign.py list
-  uv run tejl_sign.py sign out/*.pdf --out signed/ --location Rijeka
-  uv run tejl_sign.py verify signed/*.pdf
+    The PIN comes from a `pin_provider` callback (terminal, app dialog or macOS dialog),
+    is kept in memory for one batch only, and is never stored or logged.
+  - signature="test" signs with a PKCS#12 file instead of the card (stamp says TEST).
 """
 from __future__ import annotations
 
-import argparse
-import getpass
 import glob
 import hashlib
 import subprocess
 import sys
+from dataclasses import asdict, dataclass, fields as dc_fields
 from pathlib import Path
+from typing import Callable
 
 DEFAULT_LIB = "/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib"
 CA_DIR = "/Applications/CertiliaMiddleware.app/Contents/certificates"
 BOX_W, BOX_H = 236, 72  # points
+CORNER_MARGIN = 40  # points
 FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"  # has Croatian glyphs (č ć đ š ž)
 FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
 FONT_MONO = "/System/Library/Fonts/Supplemental/Courier New Bold.ttf"
+
+SIGNATURE_KINDS = ("qualified", "test")
+PLACEMENTS = ("auto", "anchor", "corner", "exact")
+CORNERS = ("bottom-right", "bottom-left", "top-right", "top-left")
+LANGS = ("auto", "hr", "en")
+
+Log = Callable[[str], None]
+SecretProvider = Callable[[str], "str | None"]
+
+
+class SignError(Exception):
+    """A user-facing failure (no card, bad settings, cancelled PIN, ...)."""
+
+
+def _nolog(_: str) -> None:
+    pass
+
+
+# ---------- options ----------
+
+@dataclass
+class SignOptions:
+    """Everything that decides how and where a PDF is signed.
+
+    signature   "qualified" = eOI card (PIN), "test" = PKCS#12 file (p12_path)
+    visible     draw the eIDAS seal; False = invisible signature (still a full PAdES signature)
+    lock        lock the PDF after signing (DocMDP P=1 + FieldMDP /All); False lets another
+                party add a countersignature afterwards
+    placement   auto   = signer's Stamp/M.P. box, else next to "M.P.", else bottom right
+                anchor = next to `anchor` text (last occurrence)
+                corner = `corner` of `page`
+                exact  = `page`, `x`, `y` (top-left of the box, from the page's top-left
+                         corner, in points; 72 pt = 1 inch), `width` x `height`
+    page        1-based page number; -1 = last page (corner / exact only)
+    out_dir     output folder; empty = a `signed` folder next to each source PDF
+    """
+
+    signature: str = "qualified"
+    p12_path: str = ""
+    visible: bool = True
+    lock: bool = True
+    lang: str = "auto"
+    placement: str = "auto"
+    anchor: str = "M.P."
+    corner: str = "bottom-right"
+    page: int = -1
+    x: float = 0.0
+    y: float = 0.0
+    width: float = BOX_W
+    height: float = BOX_H
+    location: str = "Rijeka"
+    reason: str = ""
+    cert_label: str = ""
+    tsa: str = ""
+    out_dir: str = ""
+    lib: str = DEFAULT_LIB
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "SignOptions":
+        known = {f.name: f for f in dc_fields(cls)}
+        clean = {}
+        for k, v in (data or {}).items():
+            if k in known and v is not None:
+                clean[k] = v
+        opts = cls(**clean)
+        opts.validate()
+        return opts
+
+    def merged(self, overrides: dict | None) -> "SignOptions":
+        d = asdict(self)
+        d.update({k: v for k, v in (overrides or {}).items() if v is not None})
+        return SignOptions.from_dict(d)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def validate(self) -> None:
+        try:
+            for name in ("x", "y", "width", "height"):
+                setattr(self, name, float(getattr(self, name)))
+            self.page = int(self.page)
+        except (TypeError, ValueError) as e:
+            raise SignError(f"page, x, y, width and height must be numbers ({e})") from None
+        for name in ("visible", "lock"):
+            v = getattr(self, name)
+            if isinstance(v, str):
+                setattr(self, name, v.strip().lower() in {"1", "true", "yes", "on"})
+        if self.signature not in SIGNATURE_KINDS:
+            raise SignError(f"signature must be one of {SIGNATURE_KINDS}, got {self.signature!r}")
+        if self.signature == "test" and not self.p12_path:
+            raise SignError("a test signature needs a PKCS#12 file (p12_path)")
+        if self.placement not in PLACEMENTS:
+            raise SignError(f"placement must be one of {PLACEMENTS}, got {self.placement!r}")
+        if self.corner not in CORNERS:
+            raise SignError(f"corner must be one of {CORNERS}, got {self.corner!r}")
+        if self.lang not in LANGS:
+            raise SignError(f"lang must be one of {LANGS}, got {self.lang!r}")
+        if self.page == 0:
+            raise SignError("page is 1-based (use -1 for the last page)")
+        if self.visible and (self.width < 60 or self.height < 24):
+            raise SignError("signature box must be at least 60 x 24 points")
+
+
+# ---------- language & placement ----------
 
 _EN_WORDS = {
     "the", "and", "of", "to", "in", "for", "this", "is", "with", "under",
@@ -52,8 +147,6 @@ _HR_WORDS = {
     "između", "stranke", "uvjeti", "vrijedi", "dobavljač", "datum",
 }
 
-
-# ---------- language & placement ----------
 
 def detect_lang(pdf_path: Path) -> str:
     """Detect whether a PDF is predominantly English ('en') or Croatian ('hr')."""
@@ -122,27 +215,44 @@ def _find_signer_stamp_box(page, signer_cn: str) -> tuple[float, float, float, f
     return None
 
 
+def _page_index(n_pages: int, page: int) -> int:
+    idx = n_pages + page if page < 0 else page - 1
+    if not 0 <= idx < n_pages:
+        raise SignError(f"page {page} does not exist (document has {n_pages} pages)")
+    return idx
+
+
 def find_box(
     pdf_path: Path,
-    anchor: str,
+    opts: SignOptions,
     *,
     signer_cn: str | None = None,
-    explicit_box: tuple[float, float, float, float] | None = None,
-    anchor_explicit: bool = False,
-) -> tuple[int, tuple[float, float, float, float]]:
-    """Return (page_index, (x1, y1, x2, y2)) in PDF user space (origin bottom-left)."""
+) -> tuple[int, tuple[float, float, float, float], str]:
+    """Return (page_index, (x1, y1, x2, y2) in PDF user space (origin bottom-left), how)."""
     import pymupdf as fitz
 
     doc = fitz.open(pdf_path)
     try:
-        if explicit_box is not None:
-            return len(doc) - 1, explicit_box
-        if not anchor_explicit and signer_cn:
-            for pno in range(len(doc) - 1, -1, -1):
+        n = len(doc)
+        if opts.placement == "exact":
+            pno = _page_index(n, opts.page)
+            h = doc[pno].rect.height
+            x1, top = opts.x, opts.y
+            return pno, (x1, h - top - opts.height, x1 + opts.width, h - top), "exact position"
+        if opts.placement == "corner":
+            pno = _page_index(n, opts.page)
+            r = doc[pno].rect
+            m, bw, bh = CORNER_MARGIN, opts.width, opts.height
+            x1 = m if opts.corner.endswith("left") else r.width - m - bw
+            y1 = m if opts.corner.startswith("bottom") else r.height - m - bh
+            return pno, (x1, y1, x1 + bw, y1 + bh), f"{opts.corner} corner"
+        if opts.placement == "auto" and signer_cn:
+            for pno in range(n - 1, -1, -1):
                 found = _find_signer_stamp_box(doc[pno], signer_cn)
                 if found is not None:
-                    return pno, found
-        for pno in range(len(doc) - 1, -1, -1):
+                    return pno, found, "signer's Stamp / M.P. box"
+        anchor = opts.anchor if opts.placement == "anchor" else "M.P."
+        for pno in range(n - 1, -1, -1):
             page = doc[pno]
             hits = page.search_for(anchor) if anchor else []
             if hits:
@@ -151,10 +261,45 @@ def find_box(
                 x1 = min(r.x1 + 4, page.rect.width - BOX_W - 20)
                 # PyMuPDF y grows downwards; put the box just above the signature line
                 yb = h - r.y0 + 4
-                return pno, (x1, yb, x1 + BOX_W, yb + BOX_H)
+                return pno, (x1, yb, x1 + BOX_W, yb + BOX_H), f"next to {anchor!r}"
+        if opts.placement == "anchor":
+            raise SignError(f"anchor text {anchor!r} not found in {pdf_path.name}")
         page = doc[-1]
         w = page.rect.width
-        return len(doc) - 1, (w - BOX_W - 40, 40, w - 40, 40 + BOX_H)
+        return n - 1, (w - BOX_W - CORNER_MARGIN, CORNER_MARGIN, w - CORNER_MARGIN, CORNER_MARGIN + BOX_H), "bottom right of last page (fallback)"
+    finally:
+        doc.close()
+
+
+def render_preview(pdf_path: Path, page_index: int, box=None, *, max_px: int = 900) -> tuple[bytes, float, tuple[float, float]]:
+    """PNG of one page (with the signature box drawn, if given). Returns (png, scale, page size)."""
+    import pymupdf as fitz
+
+    doc = fitz.open(pdf_path)
+    try:
+        page = doc[page_index]
+        w, h = page.rect.width, page.rect.height
+        scale = max_px / max(w, h)
+        if box is not None:
+            x1, y1, x2, y2 = box
+            rect = fitz.Rect(x1, h - y2, x2, h - y1)
+            page.draw_rect(rect, color=(0.08, 0.64, 0.29), fill=(0.08, 0.64, 0.29), fill_opacity=0.18, width=1.5)
+        png = page.get_pixmap(matrix=fitz.Matrix(scale, scale)).tobytes("png")
+        return png, scale, (w, h)
+    finally:
+        doc.close()
+
+
+def pdf_info(pdf_path: Path) -> dict:
+    import pymupdf as fitz
+
+    doc = fitz.open(pdf_path)
+    try:
+        return {
+            "path": str(pdf_path),
+            "pages": len(doc),
+            "page_sizes_pt": [[round(p.rect.width, 1), round(p.rect.height, 1)] for p in doc],
+        }
     finally:
         doc.close()
 
@@ -189,54 +334,65 @@ def card_certs(session):
     return out
 
 
-def pick_signing_cert(certs, label: str | None):
-    if label:
-        for c in certs:
-            if c["label"] == label:
-                return c
-        sys.exit(f"no certificate with label {label!r} on the card")
-    nr = [c for c in certs if "non_repudiation" in c["ku"] or "content_commitment" in c["ku"]]
-    if len(nr) == 1:
-        return nr[0]
-    if not nr:
-        sys.exit("no non-repudiation (signing) certificate found; use `list` and --cert-label")
-    sys.exit("several signing certificates found; choose one with --cert-label (see `list`)")
+def _is_signing(c) -> bool:
+    return bool({"non_repudiation", "content_commitment"} & c["ku"])
 
 
-def cmd_list(args) -> None:
+def list_card(lib_path: str = DEFAULT_LIB) -> dict:
+    """Readers, tokens and certificates on the card (no PIN needed)."""
     import pkcs11
 
-    lib = pkcs11.lib(args.lib)
-    print(f"library: {lib.manufacturer_id} / {lib.library_description}")
-    slots = lib.get_slots()
-    if not slots:
-        print("no card reader found: connect the reader and insert the eOI card")
-        return
-    for s in slots:
-        print(f"slot: {s.slot_description.strip()}")
+    if not Path(lib_path).exists():
+        raise SignError(f"Certilia middleware not found at {lib_path}")
+    lib = pkcs11.lib(lib_path)
+    out = {"library": f"{lib.manufacturer_id} / {lib.library_description}", "slots": []}
+    for s in lib.get_slots():
+        slot = {"slot": s.slot_description.strip(), "token": None, "certificates": []}
+        out["slots"].append(slot)
         try:
             tok = s.get_token()
         except Exception:
-            print("  (no card in this reader)")
             continue
-        print(f"  token: {tok.label.strip()}  serial: {tok.serial.decode(errors='ignore').strip() if isinstance(tok.serial, bytes) else tok.serial}")
-        with tok.open() as session:
-            for c in card_certs(session):
-                cert = c["cert"]
-                mark = "  <- signing (qualified)" if ({"non_repudiation", "content_commitment"} & c["ku"]) else ""
-                print(f"  cert label={c['label']!r}: {cert.subject.human_friendly} | valid to {cert['tbs_certificate']['validity']['not_after'].native:%d.%m.%Y}{mark}")
+        serial = tok.serial.decode(errors="ignore").strip() if isinstance(tok.serial, bytes) else tok.serial
+        slot["token"] = {"label": tok.label.strip(), "serial": serial}
+        try:
+            with tok.open() as session:
+                for c in card_certs(session):
+                    cert = c["cert"]
+                    slot["certificates"].append({
+                        "label": c["label"],
+                        "subject": cert.subject.human_friendly,
+                        "common_name": cert.subject.native.get("common_name"),
+                        "valid_to": f"{cert['tbs_certificate']['validity']['not_after'].native:%d.%m.%Y}",
+                        "signing": _is_signing(c),
+                    })
+        except pkcs11.PKCS11Error as e:
+            slot["error"] = type(e).__name__
+    return out
 
 
-# ---------- signing ----------
+def card_signer_cn(lib_path: str = DEFAULT_LIB, cert_label: str = "") -> str | None:
+    """Common name on the card's signing certificate, or None (no card / no middleware)."""
+    try:
+        info = list_card(lib_path)
+    except Exception:
+        return None
+    for slot in info["slots"]:
+        for c in slot["certificates"]:
+            if (cert_label and c["label"] == cert_label) or (not cert_label and c["signing"]):
+                return c["common_name"]
+    return None
 
-def make_signer_card(args):
+
+def make_signer_card(opts: SignOptions, pin_provider: SecretProvider, log: Log = _nolog):
     import pkcs11
-    from pyhanko.sign import pkcs11 as hp11
 
-    lib = pkcs11.lib(args.lib)
+    if not Path(opts.lib).exists():
+        raise SignError(f"Certilia middleware not found at {opts.lib}")
+    lib = pkcs11.lib(opts.lib)
     slots = lib.get_slots(token_present=True)
     if not slots:
-        sys.exit("no eOI card found: connect the reader and insert the card")
+        raise SignError("no eOI card found: connect the reader and insert the card")
     # eOI exposes two tokens (Sign / Iden) in separate slots; certificates are readable
     # without login, so find the token that holds the signing certificate before the PIN
     token = chosen = None
@@ -247,57 +403,45 @@ def make_signer_card(args):
                 certs = card_certs(s0)
         except pkcs11.PKCS11Error:
             continue  # unreadable slot (e.g. busy identification token): try the next one
-        if args.cert_label:
-            wanted = [c for c in certs if c["label"] == args.cert_label]
+        if opts.cert_label:
+            wanted = [c for c in certs if c["label"] == opts.cert_label]
         else:
-            wanted = [c for c in certs if {"non_repudiation", "content_commitment"} & c["ku"]]
+            wanted = [c for c in certs if _is_signing(c)]
         if wanted:
             token, chosen = tok, wanted[0]
             break
     if token is None:
-        sys.exit("no signing (non-repudiation) certificate found on the card; see `list`")
-    print(f"Token: {token.label.strip()} | signing as: {chosen['cert'].subject.human_friendly}")
+        raise SignError("no signing (non-repudiation) certificate found on the card; see `list`")
+    log(f"Token: {token.label.strip()} | signing as: {chosen['cert'].subject.human_friendly}")
     if token.flags & pkcs11.TokenFlag.PROTECTED_AUTHENTICATION_PATH:
-        sys.exit("this card uses a PIN pad; PIN-pad signing is not supported yet")
-    pin = prompt_pin(use_dialog=args.pin_dialog)
-    return EoiSigner(token, chosen["id"], chosen["cert"], pin), None
+        raise SignError("this card uses a PIN pad; PIN-pad signing is not supported yet")
+    pin = pin_provider("eOI signing PIN (kept in memory for this batch only, never stored):")
+    if not pin:
+        raise SignError("signing cancelled (no PIN entered)")
+    return EoiSigner(token, chosen["id"], chosen["cert"], pin)
 
 
-def prompt_pin(*, use_dialog: bool = False) -> str:
-    """Read the eOI signing PIN from TTY, or via native macOS hidden dialog."""
-    prompt = "eOI signing PIN (kept in memory for this batch only, never stored): "
-    if not use_dialog and sys.stdin.isatty():
-        return getpass.getpass(prompt)
-    if sys.platform == "darwin":
-        script = (
-            'tell application "System Events" to activate\n'
-            'text returned of (display dialog '
-            '"Enter eOI signing PIN (kept in memory for this batch only, never stored):" '
-            'default answer "" with hidden answer with title "tejl-sign")'
-        )
-        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-        if res.returncode != 0 and "User canceled" not in res.stderr and "(-128)" not in res.stderr:
-            # Fallback without System Events activate in case Automation permission is denied
-            fallback = (
-                'text returned of (display dialog '
-                '"Enter eOI signing PIN (kept in memory for this batch only, never stored):" '
-                'default answer "" with hidden answer with title "tejl-sign")'
-            )
-            res = subprocess.run(["osascript", "-e", fallback], capture_output=True, text=True)
-        if res.returncode != 0:
-            sys.exit("signing cancelled (PIN dialog dismissed)")
-        pin = res.stdout.rstrip("\r\n")
-        if not pin:
-            sys.exit("empty PIN; signing cancelled")
-        return pin
-    sys.exit("interactive terminal required to enter eOI signing PIN")
+def macos_secret_dialog(prompt: str) -> str | None:
+    """Native macOS hidden-answer dialog. Returns None if cancelled."""
+    if sys.platform != "darwin":
+        raise SignError("a PIN dialog is only available on macOS; use the terminal CLI")
+    msg = prompt.replace("\\", "\\\\").replace('"', '\\"')
+    dialog = f'text returned of (display dialog "{msg}" default answer "" with hidden answer with title "tejl-sign")'
+    res = subprocess.run(["osascript", "-e", f'tell application "System Events" to activate\n{dialog}'],
+                         capture_output=True, text=True)
+    if res.returncode != 0 and "User canceled" not in res.stderr and "(-128)" not in res.stderr:
+        # Fallback without System Events activate in case Automation permission is denied
+        res = subprocess.run(["osascript", "-e", dialog], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    return res.stdout.rstrip("\r\n") or None
 
 
 def _make_eoi_signer_class():
     from pyhanko.sign.signers import Signer
     from pyhanko_certvalidator.registry import SimpleCertificateStore
 
-    class EoiSigner(Signer):
+    class _EoiSigner(Signer):
         """Signs one digest per fresh, logged-in card session.
 
         The Certilia/AKD eOI middleware drops the user login before pyHanko's own
@@ -313,7 +457,6 @@ def _make_eoi_signer_class():
             super().__init__(signing_cert=cert, cert_registry=SimpleCertificateStore.from_certs([cert]))
 
         async def async_sign_raw(self, data: bytes, digest_algorithm: str, dry_run=False) -> bytes:
-            import hashlib
             import pkcs11
             from asn1crypto.algos import DSASignature
 
@@ -335,28 +478,34 @@ def _make_eoi_signer_class():
                     pass  # the middleware already logged out after the signature
             return DSASignature.from_p1363(raw).dump()
 
-    return EoiSigner
+    return _EoiSigner
 
 
 def EoiSigner(token, key_id, cert, pin):
     return _make_eoi_signer_class()(token, key_id, cert, pin)
 
 
-def make_signer_p12(path: str):
+def make_signer_p12(path: str, password_provider: SecretProvider):
     from pyhanko.sign import signers
 
+    if not Path(path).is_file():
+        raise SignError(f"PKCS#12 file not found: {path}")
     signer = signers.SimpleSigner.load_pkcs12(path, passphrase=None)
     if signer is None:
-        pw = getpass.getpass("PKCS#12 password (test): ").encode() or None
-        signer = signers.SimpleSigner.load_pkcs12(path, passphrase=pw)
-    return signer, None
+        pw = password_provider("PKCS#12 password (test certificate):")
+        signer = signers.SimpleSigner.load_pkcs12(path, passphrase=pw.encode() if pw else None)
+    if signer is None:
+        raise SignError("could not open the PKCS#12 file (wrong password?)")
+    return signer
 
 
-def signer_name(signer) -> str:
-    cert = signer.signing_cert
-    cn = cert.subject.native.get("common_name") or cert.subject.human_friendly
-    return cn
+def open_signer(opts: SignOptions, secret_provider: SecretProvider, log: Log = _nolog):
+    if opts.signature == "test":
+        return make_signer_p12(opts.p12_path, secret_provider)
+    return make_signer_card(opts, secret_provider, log)
 
+
+# ---------- visible seal ----------
 
 def extract_cert_info(cert, doc_sha256: str) -> dict[str, str]:
     """Extract structured X.509 certificate metadata for the visible seal and QR payload."""
@@ -605,65 +754,60 @@ def stamp_image(
     return img
 
 
-def _parse_box(spec: str | None) -> tuple[float, float, float, float] | None:
-    if not spec:
-        return None
-    parts = [float(x.strip()) for x in spec.split(",")]
-    if len(parts) != 4:
-        sys.exit("--box must be x1,y1,x2,y2 (4 comma-separated points in PDF user space)")
-    return (parts[0], parts[1], parts[2], parts[3])
+# ---------- signing ----------
+
+UNLOCKED_DIR = "unlocked"
 
 
-def sign_one(signer, src: Path, dst: Path, args) -> str:
+def output_path(src: Path, opts: SignOptions) -> Path:
+    if opts.out_dir:
+        return Path(opts.out_dir).expanduser() / src.name
+    if src.parent.name == UNLOCKED_DIR:
+        # re-signing an unlocked copy: put it back where the signed version came from
+        return src.parent.parent / src.name
+    return src.parent / "signed" / src.name
+
+
+def sign_one(signer, src: Path, dst: Path, opts: SignOptions) -> dict:
+    from pyhanko.pdf_utils.images import PdfImage
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
     from pyhanko.pdf_utils.layout import AxisAlignment, Margins, SimpleBoxLayoutRule
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign import fields, signers
     from pyhanko.stamp import TextStampStyle
-    from pyhanko.pdf_utils.images import PdfImage
 
-    lang = detect_lang(src) if args.lang == "auto" else args.lang
+    lang = detect_lang(src) if opts.lang == "auto" else opts.lang
     doc_sha256 = hashlib.sha256(src.read_bytes()).hexdigest()
     info = extract_cert_info(signer.signing_cert, doc_sha256)
-    cn = info["cn"]
-    explicit_box = _parse_box(args.box)
-    anchor_explicit = args.anchor is not None
-    anchor = args.anchor if anchor_explicit else "M.P."
-
-    page, box = find_box(
-        src,
-        anchor,
-        signer_cn=cn,
-        explicit_box=explicit_box,
-        anchor_explicit=anchor_explicit,
-    )
-    box_w = max(1.0, box[2] - box[0])
-    box_h = max(1.0, box[3] - box[1])
-    lock = not args.no_lock
+    page, box, how = find_box(src, opts, signer_cn=info["cn"])
+    lock = opts.lock
     with src.open("rb") as chk:
         prior_sigs = len(PdfFileReader(chk).embedded_signatures)
     base_field = "Signature" if lang == "en" else "Potpis"
     field = base_field if prior_sigs == 0 else f"{base_field}_{prior_sigs + 1}"
-    reason = args.reason if args.reason is not None else (
-        "Qualified electronic signature" if lang == "en" else "Ponuda"
-    )
-    style = TextStampStyle(
-        stamp_text="",
-        border_width=0,
-        background=PdfImage(
-            stamp_image(info, args.location, qualified=not args.p12, lang=lang, box_w=box_w, box_h=box_h)
-        ),
-        background_layout=SimpleBoxLayoutRule(
-            x_align=AxisAlignment.ALIGN_MIN,
-            y_align=AxisAlignment.ALIGN_MID,
-            margins=Margins.uniform(0),
-        ),
-        background_opacity=1,
-    )
+    reason = opts.reason or ("Qualified electronic signature" if lang == "en" else "Ponuda")
+
+    style = None
+    if opts.visible:
+        box_w = max(1.0, box[2] - box[0])
+        box_h = max(1.0, box[3] - box[1])
+        style = TextStampStyle(
+            stamp_text="",
+            border_width=0,
+            background=PdfImage(
+                stamp_image(info, opts.location, qualified=opts.signature == "qualified", lang=lang, box_w=box_w, box_h=box_h)
+            ),
+            background_layout=SimpleBoxLayoutRule(
+                x_align=AxisAlignment.ALIGN_MIN,
+                y_align=AxisAlignment.ALIGN_MID,
+                margins=Margins.uniform(0),
+            ),
+            background_opacity=1,
+        )
     meta = signers.PdfSignatureMetadata(
         field_name=field,
         reason=reason,
-        location=args.location,
+        location=opts.location,
         subfilter=fields.SigSeedSubFilter.PADES,
         md_algorithm="sha384",
         use_pades_lta=False,
@@ -671,13 +815,13 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
         docmdp_permissions=fields.MDPPerm.NO_CHANGES if lock else fields.MDPPerm.FILL_FORMS,
     )
     timestamper = None
-    if args.tsa:
+    if opts.tsa:
         from pyhanko.sign.timestamps import HTTPTimeStamper
-        timestamper = HTTPTimeStamper(args.tsa)
+        timestamper = HTTPTimeStamper(opts.tsa)
     sig_spec = fields.SigFieldSpec(
         field,
         on_page=page,
-        box=tuple(int(round(v)) for v in box),
+        box=tuple(int(round(v)) for v in box) if opts.visible else None,
         field_mdp_spec=fields.FieldMDPSpec(fields.FieldMDPAction.ALL) if lock else None,
         doc_mdp_update_value=fields.MDPPerm.NO_CHANGES if lock else None,
     )
@@ -692,33 +836,58 @@ def sign_one(signer, src: Path, dst: Path, args) -> str:
             tmp.replace(dst)
         finally:
             tmp.unlink(missing_ok=True)
-    return lang
+    return {
+        "source": str(src),
+        "signed": str(dst),
+        "lang": lang,
+        "page": page + 1,
+        "box_pdf_pt": [round(v, 1) for v in box] if opts.visible else None,
+        "placement": how if opts.visible else "invisible",
+        "locked": lock,
+        "signer": info["cn"],
+    }
 
 
-def cmd_sign(args) -> None:
-    files = [Path(p) for pat in args.pdf for p in sorted(glob.glob(pat))]
-    files = [f for f in files if f.suffix.lower() == ".pdf"]
+def expand_pdfs(patterns: list[str]) -> list[Path]:
+    files: list[Path] = []
+    for pat in patterns:
+        p = Path(pat).expanduser()
+        matches = sorted(glob.glob(str(p))) or ([str(p)] if p.exists() else [])
+        files.extend(Path(m) for m in matches)
+    files = [f for f in files if f.suffix.lower() == ".pdf" and f.is_file()]
     if not files:
-        sys.exit("no PDF files given")
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    signer, session = make_signer_p12(args.p12) if args.p12 else make_signer_card(args)
-    try:
-        for f in files:
-            dst = out / f.name
-            if dst.resolve() == f.resolve():
-                sys.exit(f"refusing to overwrite the source: {f}")
-            lang = sign_one(signer, f, dst, args)
-            print(f"signed  [{lang}] {dst}")
-    finally:
-        if session is not None:
-            session.close()
-    print("done: run `verify` on the signed files")
+        raise SignError("no PDF files given (or none of them exist)")
+    return files
+
+
+def sign_files(
+    patterns: list[str],
+    opts: SignOptions,
+    secret_provider: SecretProvider,
+    log: Log = _nolog,
+) -> list[dict]:
+    """Sign PDFs in one batch (one PIN). Sources are never overwritten."""
+    opts.validate()
+    files = expand_pdfs(patterns)
+    plan = []
+    for f in files:
+        dst = output_path(f, opts)
+        if dst.resolve() == f.resolve():
+            raise SignError(f"refusing to overwrite the source: {f}")
+        plan.append((f, dst))
+    signer = open_signer(opts, secret_provider, log)
+    results = []
+    for f, dst in plan:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        r = sign_one(signer, f, dst, opts)
+        log(f"signed  [{r['lang']}] {dst}")
+        results.append(r)
+    return results
 
 
 # ---------- verification ----------
 
-def load_roots(extra: list[str]):
+def load_roots(extra: list[str] | None = None):
     from asn1crypto import pem, x509
 
     roots = []
@@ -757,55 +926,117 @@ def _is_sig_locked(sig) -> bool:
     return False
 
 
-def cmd_verify(args) -> None:
+def verify_files(patterns: list[str], trust: list[str] | None = None, online: bool = False) -> list[dict]:
+    """Validate every signature in the given PDFs. status: OK | INTACT | BROKEN | UNSIGNED."""
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign.validation import validate_pdf_signature
     from pyhanko_certvalidator import ValidationContext
 
-    vc = ValidationContext(trust_roots=load_roots(args.trust), allow_fetching=args.online)
-    bad = 0
-    for pat in args.pdf:
-        for p in sorted(glob.glob(pat)):
-            with open(p, "rb") as f:
-                r = PdfFileReader(f)
-                sigs = r.embedded_signatures
-                if not sigs:
-                    print(f"UNSIGNED  {p}"); bad += 1; continue
-                for s in sigs:
-                    st = validate_pdf_signature(s, vc)
-                    who = st.signing_cert.subject.human_friendly if st.signing_cert else "?"
-                    locked = _is_sig_locked(s)
-                    ok = st.intact and st.valid and (st.docmdp_ok is not False)
-                    print(f"{'OK      ' if ok and st.trusted else 'INTACT  ' if ok else 'BROKEN  '} {p} | {who} | coverage={st.coverage.name} | locked={locked} | trusted={st.trusted}")
-                    bad += 0 if ok else 1
-    sys.exit(1 if bad else 0)
+    vc = ValidationContext(trust_roots=load_roots(trust), allow_fetching=online)
+    out = []
+    for p in expand_pdfs(patterns):
+        with open(p, "rb") as f:
+            sigs = PdfFileReader(f).embedded_signatures
+            if not sigs:
+                out.append({"file": str(p), "status": "UNSIGNED"})
+                continue
+            for s in sigs:
+                st = validate_pdf_signature(s, vc)
+                ok = st.intact and st.valid and (st.docmdp_ok is not False)
+                out.append({
+                    "file": str(p),
+                    "status": "OK" if ok and st.trusted else "INTACT" if ok else "BROKEN",
+                    "signer": st.signing_cert.subject.human_friendly if st.signing_cert else "?",
+                    "coverage": st.coverage.name,
+                    "locked": _is_sig_locked(s),
+                    "trusted": bool(st.trusted),
+                })
+    return out
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lib", default=DEFAULT_LIB, help="PKCS#11 module (Certilia middleware)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="show readers, card and certificates")
-    s = sub.add_parser("sign", help="sign PDFs (one PIN for the whole batch)")
-    s.add_argument("pdf", nargs="+")
-    s.add_argument("--out", required=True)
-    s.add_argument("--lang", choices=["auto", "hr", "en"], default="auto", help="stamp language: auto-detect from PDF (default), hr, or en")
-    s.add_argument("--anchor", default=None, help="text next to which the visible signature goes (default: signer Stamp/M.P. box, else 'M.P.', '' = bottom right)")
-    s.add_argument("--box", default=None, help="explicit signature box on last page: x1,y1,x2,y2 in PDF points")
-    s.add_argument("--reason", default=None, help="signature reason metadata (default: 'Qualified electronic signature' for en, 'Ponuda' for hr)")
-    s.add_argument("--location", default="Rijeka")
-    s.add_argument("--cert-label", default=None)
-    s.add_argument("--tsa", default=None, help="RFC 3161 timestamp server URL (PAdES-B-T)")
-    s.add_argument("--no-lock", action="store_true", help="do not lock the PDF against further edits/signatures (default: locked with DocMDP P=1 + FieldMDP /All)")
-    s.add_argument("--pin-dialog", action="store_true", help="prompt for eOI PIN in a native macOS hidden dialog")
-    s.add_argument("--p12", default=None, help="test only: sign with a PKCS#12 file instead of the card")
-    v = sub.add_parser("verify", help="validate signatures")
-    v.add_argument("pdf", nargs="+")
-    v.add_argument("--trust", nargs="*", default=[], help="extra trust roots (PEM/DER)")
-    v.add_argument("--online", action="store_true", help="allow fetching OCSP/CRL")
-    args = ap.parse_args()
-    {"list": cmd_list, "sign": cmd_sign, "verify": cmd_verify}[args.cmd](args)
+# ---------- unlock ----------
+
+def signature_summary(pdf_path: Path) -> dict:
+    """Signatures in a PDF and whether any of them locks it (no validation, fast)."""
+    from pyhanko.pdf_utils.reader import PdfFileReader
+
+    with open(pdf_path, "rb") as f:
+        sigs = PdfFileReader(f, strict=False).embedded_signatures
+        out = []
+        for s in sigs:
+            try:
+                cn = s.signer_cert.subject.native.get("common_name") or s.signer_cert.subject.human_friendly
+            except Exception:
+                cn = "?"
+            out.append({"field": s.field_name, "signer": cn, "locked": _is_sig_locked(s), "revision": s.signed_revision})
+    return {"signed": bool(out), "locked": any(x["locked"] for x in out), "signatures": out}
 
 
-if __name__ == "__main__":
-    main()
+def unlocked_path(src: Path) -> Path:
+    return src.parent / UNLOCKED_DIR / src.name
+
+
+def unlock_pdf(src: Path, dst: Path | None = None) -> dict:
+    """Make an editable, unsigned copy of a signed (locked) PDF. The signed file is untouched.
+
+    Signatures are added as incremental updates, so the document as it was right before
+    the first signature is still inside the file, byte for byte. We cut the file back to
+    that revision ("restored"). If the first signature sits in the document's very first
+    revision there is nothing to go back to, so we strip the signature fields and the
+    lock (/Perms) instead and rewrite the file ("stripped": the visible seal goes away).
+    """
+    from pyhanko.pdf_utils.reader import PdfFileReader
+
+    src = Path(src).expanduser()
+    if not src.is_file() or src.suffix.lower() != ".pdf":
+        raise SignError(f"not a PDF: {src}")
+    dst = Path(dst) if dst else unlocked_path(src)
+    if dst.resolve() == src.resolve():
+        raise SignError("refusing to overwrite the signed file; choose another output")
+    data = src.read_bytes()
+    import io
+    r = PdfFileReader(io.BytesIO(data), strict=False)
+    sigs = r.embedded_signatures
+    if not sigs:
+        raise SignError(f"{src.name} is not signed; it is already editable")
+    removed = [{"signer": x["signer"], "locked": x["locked"]} for x in signature_summary(src)["signatures"]]
+    first_rev = min(s.signed_revision for s in sigs)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    try:
+        if first_rev > 0:
+            end = r.xrefs.get_xref_container_info(first_rev - 1).end_location
+            eof = data.find(b"%%EOF", end)
+            if eof < 0:
+                raise SignError("could not find the end of the unsigned revision")
+            cut = eof + len(b"%%EOF")
+            while cut < len(data) and data[cut:cut + 1] in (b"\r", b"\n"):
+                cut += 1
+            tmp.write_bytes(data[:cut])
+            method = "restored the document as it was before signing"
+        else:
+            _strip_signatures(src, tmp)
+            method = "removed signatures and lock (signed in its first revision, no earlier version inside)"
+        with open(tmp, "rb") as f:
+            if PdfFileReader(f, strict=False).embedded_signatures:
+                raise SignError("unlock failed: the copy still contains signatures")
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"source": str(src), "unlocked": str(dst), "method": method, "removed_signatures": removed}
+
+
+def _strip_signatures(src: Path, dst: Path) -> None:
+    import pymupdf as fitz
+
+    doc = fitz.open(src)
+    try:
+        for page in doc:
+            for w in list(page.widgets() or []):
+                if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+                    page.delete_widget(w)
+        cat = doc.pdf_catalog()
+        doc.xref_set_key(cat, "Perms", "null")
+        doc.save(dst, garbage=3, deflate=True)
+    finally:
+        doc.close()

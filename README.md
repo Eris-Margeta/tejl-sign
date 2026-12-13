@@ -21,15 +21,53 @@ Batch PAdES signing of final PDFs with the Croatian eOI card through the Certili
   `BROKEN` and prints `locked=True` when locked). Pass `--no-lock` only when another party still
   needs to add a digital countersignature afterwards.
 
+## Desktop app (works without AI)
+
 ```
-uv run tejl_sign.py list
-uv run tejl_sign.py sign path/to/*.pdf --out path/to/signed --location Rijeka
-uv run tejl_sign.py verify "path/to/signed/*.pdf"
+./scripts/make-mac-app.sh        # builds ~/Applications/Tejl Sign.app (double-click to open)
+uv run tejl-sign-app [file.pdf…] # or run it straight from the repo
+```
+
+Add PDFs, choose **what kind of signature** (qualified eOI card with PIN, or test PKCS#12; visible
+seal or invisible; locked or open for countersigning; seal language) and **where to sign**:
+automatic (signer's Stamp / M.P. box), next to a text, a page corner, or an exact position (page,
+X/Y from the top-left in points, W/H). Drag on the preview to set an exact position. *Save as
+default* stores the settings in `~/Library/Application Support/tejl-sign/settings.json`; the MCP
+server uses the same defaults.
+
+**Unlock for editing** (also `uv run tejl-sign unlock FILE.pdf`, MCP `unlock_pdf`): makes an
+editable, unsigned copy of a signed / locked PDF in an `unlocked` folder next to it. Signatures are
+incremental updates, so the copy is the document exactly as it was before signing (byte for byte);
+a PDF signed in its very first revision gets its signature fields and lock stripped instead. Edit
+the copy (*Open in PDF editor*), then sign it again: with no output folder set, the new signed
+version goes back to the signed file's folder and replaces the old one. The signed file itself is
+never changed by unlocking.
+
+## Claude / Codex (MCP)
+
+The app's **AI connections** tab registers the `tejl-sign` MCP server (stdio) with Claude Code
+(`claude mcp add --scope user`), Claude Desktop (`claude_desktop_config.json`) and Codex
+(`~/.codex/config.toml`). Manual command for any MCP client:
+
+```
+uv --directory /path/to/tejl-sign run --quiet tejl-sign-mcp
+```
+
+Tools: `get_settings`, `list_card`, `pdf_info`, `preview_placement` (page image with the seal box),
+`sign_pdfs`, `verify_pdfs`, `signature_status`, `unlock_pdf`. Arguments left out use the saved defaults. The AI never sees the PIN:
+each qualified signing opens a native macOS PIN dialog that only the person at the Mac answers.
+
+## CLI
+
+```
+uv run tejl-sign list
+uv run tejl-sign sign path/to/*.pdf --out path/to/signed --location Rijeka
+uv run tejl-sign verify "path/to/signed/*.pdf"
 ```
 
 Options: `--lang {auto,hr,en}`, `--anchor TEXT`, `--box x1,y1,x2,y2`, `--reason`, `--cert-label`,
-`--no-lock`, `--pin-dialog`, `--tsa URL` (RFC 3161 timestamp, PAdES-B-T), `--p12 FILE` (tests
-only, marks the stamp TESTNI / TEST), `verify --online` (OCSP/CRL).
+`--no-lock`, `--invisible`, `--pin-dialog`, `--tsa URL` (RFC 3161 timestamp, PAdES-B-T), `--p12 FILE`
+(tests only, marks the stamp TESTNI / TEST), `verify --online` (OCSP/CRL).
 
 Tested 24.11.2026 with a throwaway test certificate: sign + verify OK, one flipped byte → BROKEN.
 Real card 24.11.2026 (AkdEidGen2, ECDSA P-384): 4 bid PDFs signed, verify OK, trusted. The middleware drops the login before C_SignInit and logs out after each signature, so each document is signed in its own fresh logged-in session.
