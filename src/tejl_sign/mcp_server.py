@@ -21,7 +21,7 @@ mcp = MCPServer(
     instructions=(
         "Sign PDF documents with a PAdES electronic signature (Croatian eOI card via Certilia, "
         "or a test PKCS#12 certificate). Workflow: optionally pdf_info / preview_placement to "
-        "check where the visible seal lands, then sign_pdfs, then verify_pdfs. To change a signed (locked) document: unlock_pdf, edit the unlocked copy, sign_pdfs on it. Signing a "
+        "check where the visible seal lands (default 300x96 pt, at least 240x76), then sign_pdfs, then verify_pdfs. To change a signed (locked) document: unlock_pdf, edit the unlocked copy, sign_pdfs on it. Signing a "
         "qualified signature asks the human for their PIN in a native dialog; never ask the "
         "user to tell you their PIN. Only sign documents the user asked you to sign. Signed "
         "copies go to a separate folder; sources are never overwritten."

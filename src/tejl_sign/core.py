@@ -26,7 +26,8 @@ from typing import Callable
 
 DEFAULT_LIB = "/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib"
 CA_DIR = "/Applications/CertiliaMiddleware.app/Contents/certificates"
-BOX_W, BOX_H = 236, 72  # points
+BOX_W, BOX_H = 300, 96  # points: default seal size, readable at 100 % zoom
+MIN_W, MIN_H = 240, 76  # smaller than this the seal text cannot be read
 CORNER_MARGIN = 40  # points
 FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"  # has Croatian glyphs (č ć đ š ž)
 FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
@@ -130,8 +131,9 @@ class SignOptions:
             raise SignError(f"lang must be one of {LANGS}, got {self.lang!r}")
         if self.page == 0:
             raise SignError("page is 1-based (use -1 for the last page)")
-        if self.visible and (self.width < 60 or self.height < 24):
-            raise SignError("signature box must be at least 60 x 24 points")
+        if self.visible and self.placement in ("exact", "corner") and (self.width < MIN_W or self.height < MIN_H):
+            raise SignError(f"the seal must be at least {MIN_W} x {MIN_H} points to stay readable "
+                            f"(now {self.width:.0f} x {self.height:.0f}); default is {BOX_W} x {BOX_H}")
 
 
 # ---------- language & placement ----------
@@ -250,7 +252,12 @@ def find_box(
             for pno in range(n - 1, -1, -1):
                 found = _find_signer_stamp_box(doc[pno], signer_cn)
                 if found is not None:
-                    return pno, found, "signer's Stamp / M.P. box"
+                    x1, y1, x2, y2 = found
+                    pw = doc[pno].rect.width
+                    x2 = max(x2, min(x1 + MIN_W, pw - 10))
+                    x1 = min(x1, x2 - MIN_W)
+                    y2 = max(y2, y1 + MIN_H)
+                    return pno, (x1, y1, x2, y2), "signer's Stamp / M.P. box"
         anchor = opts.anchor if opts.placement == "anchor" else "M.P."
         for pno in range(n - 1, -1, -1):
             page = doc[pno]

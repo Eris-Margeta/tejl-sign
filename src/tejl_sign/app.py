@@ -183,7 +183,7 @@ class App:
             r, c = 3 + i // 2, (i % 2) * 2
             ttk.Label(grid, text=label).grid(row=r, column=c, sticky="w")
             ttk.Entry(grid, textvariable=v[key], width=6).grid(row=r, column=c + 1, sticky="w", pady=1)
-        ttk.Label(pl, text="X/Y = top-left of the seal from the page's top-left,\nin points (72 pt = 1 inch). W/H also size corners.",
+        ttk.Label(pl, text=f"X/Y = top-left of the seal from the page's top-left,\nin points (72 pt = 1 inch). W/H also size corners.\nSeal: default {core.BOX_W} x {core.BOX_H}, at least {core.MIN_W} x {core.MIN_H}.",
                   foreground="gray").pack(anchor="w", padx=PAD, pady=(0, PAD))
 
         det = ttk.LabelFrame(parent, text="Details")
@@ -413,15 +413,18 @@ class App:
         x1, x2 = sorted(((x0 - 10) / s, (ev.x - 10) / s))
         y1, y2 = sorted(((y0 - 10) / s, (ev.y - 10) / s))
         if x2 - x1 < 20 or y2 - y1 < 10:  # a click: keep the current size, move the seal there
-            w = float(self.v["width"].get() or core.BOX_W)
-            h = float(self.v["height"].get() or core.BOX_H)
-            x2, y2 = x1 + w, y1 + h
+            try:
+                w, h = float(self.v["width"].get()), float(self.v["height"].get())
+            except ValueError:
+                w, h = core.BOX_W, core.BOX_H
+            x2, y2 = x1 + max(w, core.MIN_W), y1 + max(h, core.MIN_H)
         self.v["placement"].set("exact")
         self.v["page"].set(str(self.preview_page + 1))
         self.v["x"].set(f"{x1:.0f}")
         self.v["y"].set(f"{y1:.0f}")
-        self.v["width"].set(f"{max(60, x2 - x1):.0f}")
-        self.v["height"].set(f"{max(24, y2 - y1):.0f}")
+        # never smaller than readable; a small drag still sets the top-left corner
+        self.v["width"].set(f"{max(core.MIN_W, x2 - x1):.0f}")
+        self.v["height"].set(f"{max(core.MIN_H, y2 - y1):.0f}")
         self.v["visible"].set(True)
 
     # ---------- text editing ----------
