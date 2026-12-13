@@ -1,82 +1,138 @@
-# tejl-sign
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="Tejl Sign icon">
+</p>
 
-Batch PAdES signing of final PDFs with the Croatian eOI card through the Certilia middleware
-(`/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib`).
+<h1 align="center">Tejl Sign</h1>
 
-- One card session per batch: the PIN is typed once by the signer, in the terminal (or in a native
-  macOS hidden dialog when invoked non-interactively) or on the reader's PIN pad. It is never
-  stored or logged. A qualified signature cannot be automated past the PIN; that is the point of it.
-- The signing (non-repudiation) certificate is chosen automatically; `list` shows both
-  certificates on the card.
-- Stamp language switches automatically between Croatian (`hr`) and English (`en`) based on the
-  PDF's text (`--lang auto` by default; override with `--lang en` or `--lang hr`).
-- Each PDF gets a visible eIDAS / Certilia-style signature seal with a scannable QR code and full
-  X.509 certificate metadata (signer CN, Subject ID / OIB, signing date & time, location, issuer
-  CA, certificate serial number, validity period, algorithm, and document SHA-256), placed cleanly
-  in the signer's signature column on two-column offers and agreements, else above `--anchor`
-  (default `M.P.`), else bottom right of the last page. Output goes to a separate folder; sources
-  are never overwritten.
-- Signed PDFs are **locked against further edits** by default (`DocMDP P=1 / NO_CHANGES`
-  certification + `FieldMDP /Lock /All`); any later change breaks the signature (`verify` shows
-  `BROKEN` and prints `locked=True` when locked). Pass `--no-lock` only when another party still
-  needs to add a digital countersignature afterwards.
+<p align="center">
+  Sign PDFs with your Croatian <b>eOI</b> ID card on a Mac: a qualified electronic signature (PAdES, eIDAS)
+  with a readable seal, from a desktop app, the command line, or Claude and Codex over MCP.
+</p>
 
-## Desktop app (works without AI)
+<p align="center">
+  <a href="https://github.com/Eris-Margeta/tejl-sign/actions/workflows/ci.yml"><img src="https://github.com/Eris-Margeta/tejl-sign/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-macOS-lightgrey" alt="macOS">
+  <img src="https://img.shields.io/badge/python-3.12%2B-blue" alt="Python 3.12+">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+</p>
 
+<p align="center">
+  <img src="assets/seal-example.png" width="600" alt="Example seal (test certificate, fictional signer)">
+</p>
+
+## Features
+
+- **Qualified signatures with the eOI card** through the Certilia middleware. The PIN is typed by
+  you, once per batch, and is never stored, logged, or shown to an AI.
+- **A seal people can read**: signer, **place and time of signing** on their own highlighted line,
+  certificate ID / OIB, issuer, serial, validity, algorithm, and a QR code with all of it plus the
+  document's SHA-256. Croatian or English, picked from the document's language.
+- **Click to place**: click where the seal's top-left corner goes; a red dashed outline shows the
+  full seal before you sign. Or let it find the signer's *M.P.* / stamp box, sit next to a word,
+  or go in a page corner.
+- **Locked by default**: signed PDFs are certified against changes (DocMDP + FieldMDP), so any
+  later edit breaks the signature. Turn it off when someone else still has to countersign.
+- **Unlock for editing**: get back the exact unsigned document from a signed one, fix the text
+  in the app (it reuses the document's own fonts), then sign and lock it again.
+- **Works without AI**, and also as an **MCP server** for Claude Code, Claude Desktop and Codex.
+- **Verify** signatures, including lock status, from the app or the CLI.
+
+## Requirements
+
+- **macOS** 12 or later (Apple Silicon or Intel).
+- A Croatian **eOI identity card** with activated certificates, and a smart-card reader.
+- **Certilia Middleware**: provides the PKCS#11 module at
+  `/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib`.
+- **Certilia Signer**: used to activate and manage the card's certificates.
+
+  Both Certilia apps are available from [certilia.com](https://www.certilia.com/).
+- [uv](https://docs.astral.sh/uv/) (`brew install uv`); it installs Python 3.12 automatically.
+
+You can try everything except qualified signing without a card, using a test PKCS#12 certificate.
+
+## Install
+
+```bash
+git clone https://github.com/Eris-Margeta/tejl-sign.git
+cd tejl-sign
+./scripts/make-mac-app.sh
 ```
-./scripts/make-mac-app.sh        # builds ~/Applications/Tejl Sign.app (double-click to open)
-uv run tejl-sign-app [file.pdf…] # or run it straight from the repo
-```
 
-Add PDFs, choose **what kind of signature** (qualified eOI card with PIN, or test PKCS#12; visible
-seal or invisible; locked or open for countersigning; seal language) and **where to sign**:
-automatic (signer's Stamp / M.P. box), next to a text, a page corner, or an exact position (page,
-X/Y from the top-left in points, W/H). Click on the preview to put the seal's top-left corner there;
-a red dashed outline shows where the full seal will be. Every seal states the place (location is
-required) and the date and time of signing on its own highlighted line. *Save as
-default* stores the settings in `~/Library/Application Support/tejl-sign/settings.json`; the MCP
-server uses the same defaults.
+That builds **Tejl Sign.app** in `~/Applications`; open it from Finder, Spotlight or the Dock.
+You can also run the app straight from the repo with `uv run tejl-sign-app [file.pdf …]`.
 
-**Unlock for editing** (also `uv run tejl-sign unlock FILE.pdf`, MCP `unlock_pdf`): makes an
-editable, unsigned copy of a signed / locked PDF in an `unlocked` folder next to it. Signatures are
-incremental updates, so the copy is the document exactly as it was before signing (byte for byte);
-a PDF signed in its very first revision gets its signature fields and lock stripped instead. Edit
-the copy (*Open in PDF editor*), then sign it again: with no output folder set, the new signed
-version goes back to the signed file's folder and replaces the old one. The signed file itself is
-never changed by unlocking.
+## Using the app
 
-**Edit text in the app**: tick **✎ Edit text** above the preview, click any piece of text, type
-the new text (or *Delete text*) and *Apply*; *Undo edit* steps back. A signed file is first
-unlocked into an editable copy. New text is written with the document's own embedded font, so it
-looks the same; any character that never appears in the document in that font cannot be drawn
-with it (embedded fonts are subsets), and the dialog warns before that piece falls back to
-Arial / Times New Roman. Edits are single text runs (one line, one font), meant for small fixes.
+1. **Add PDFs**.
+2. Choose **what kind of signature**: qualified (eOI card + PIN) or test certificate; visible seal
+   or invisible; locked or open for countersigning; seal language.
+3. Choose **where**: click the preview to put the seal's top-left corner there, or pick automatic,
+   next to a text, a corner, or exact coordinates. **Location** (e.g. *Rijeka*) is required: every
+   seal states where and when it was signed.
+4. **Sign selected PDFs.** Signed copies go to a `signed` folder next to the originals; originals
+   are never overwritten. *Save as default* keeps your settings for next time.
 
-## Claude / Codex (MCP)
+**Unlock for editing** makes an editable, unsigned copy of a signed PDF in an `unlocked` folder.
+Signatures are incremental updates, so this is the document exactly as it was before signing.
+Tick **✎ Edit text**, click any text, type the change and *Apply* (*Undo edit* steps back). Sign
+the copy again and the new signed file replaces the old one.
 
-The app's **AI connections** tab registers the `tejl-sign` MCP server (stdio) with Claude Code
-(`claude mcp add --scope user`), Claude Desktop (`claude_desktop_config.json`) and Codex
-(`~/.codex/config.toml`). Manual command for any MCP client:
+Text edits use the document's embedded font. Embedded fonts are usually subsets, so a character
+that never appeared in that font falls back to Arial / Times New Roman, and the app warns you first.
 
-```
+## Claude and Codex (MCP)
+
+In the app, open **AI connections** and click *Connect* for Claude Code, Claude Desktop or Codex.
+For any other MCP client, run the server over stdio:
+
+```bash
 uv --directory /path/to/tejl-sign run --quiet tejl-sign-mcp
 ```
 
-Tools: `get_settings`, `list_card`, `pdf_info`, `preview_placement` (page image with the seal box),
-`sign_pdfs`, `verify_pdfs`, `signature_status`, `unlock_pdf`. Arguments left out use the saved defaults. The AI never sees the PIN:
-each qualified signing opens a native macOS PIN dialog that only the person at the Mac answers.
+Tools: `get_settings`, `list_card`, `pdf_info`, `preview_placement` (page image with the seal
+outline), `sign_pdfs`, `verify_pdfs`, `signature_status`, `unlock_pdf`. Arguments you leave out
+use the app's saved defaults.
 
-## CLI
+**The AI never sees your PIN.** For each qualified signing, a native macOS dialog opens and only
+the person at the Mac can answer it.
 
+## Command line
+
+```bash
+uv run tejl-sign list                                    # card, certificates
+uv run tejl-sign sign contracts/*.pdf --location Rijeka  # → contracts/signed/
+uv run tejl-sign verify "contracts/signed/*.pdf"
+uv run tejl-sign unlock contracts/signed/offer.pdf       # → contracts/signed/unlocked/
 ```
-uv run tejl-sign list
-uv run tejl-sign sign path/to/*.pdf --out path/to/signed --location Rijeka
-uv run tejl-sign verify "path/to/signed/*.pdf"
+
+| Option | Meaning |
+| --- | --- |
+| `--location` | Place of signing shown on the seal (required, default `Rijeka`) |
+| `--lang {auto,hr,en}` | Seal language |
+| `--anchor TEXT` | Place the seal next to this text (default `M.P.`) |
+| `--box x1,y1,x2,y2` | Exact box in PDF points |
+| `--invisible` | No visible seal |
+| `--no-lock` | Allow later countersignatures |
+| `--tsa URL` | RFC 3161 timestamp (PAdES-B-T) |
+| `--cert-label` | Pick a certificate on the card by label |
+| `--pin-dialog` | Ask for the PIN in a native macOS dialog |
+| `--p12 FILE` | Test certificate instead of the card (seal says TEST) |
+| `verify --online` | Check revocation with OCSP / CRL |
+
+## Development
+
+```bash
+uv sync
+uv run pytest            # uses a throwaway test certificate; no card needed
+uvx ruff check src scripts tests
+uv run python scripts/make-icon.py   # regenerate assets/icon.png and the .icns
 ```
 
-Options: `--lang {auto,hr,en}`, `--anchor TEXT`, `--box x1,y1,x2,y2`, `--reason`, `--cert-label`,
-`--no-lock`, `--invisible`, `--pin-dialog`, `--tsa URL` (RFC 3161 timestamp, PAdES-B-T), `--p12 FILE`
-(tests only, marks the stamp TESTNI / TEST), `verify --online` (OCSP/CRL).
+Settings live in `~/Library/Application Support/tejl-sign/settings.json` (override the folder
+with `TEJL_SIGN_CONFIG_DIR`). See [SECURITY.md](SECURITY.md) for how the PIN is handled.
 
-Tested 24.11.2026 with a throwaway test certificate: sign + verify OK, one flipped byte → BROKEN.
-Real card 24.11.2026 (AkdEidGen2, ECDSA P-384): 4 bid PDFs signed, verify OK, trusted. The middleware drops the login before C_SignInit and logs out after each signature, so each document is signed in its own fresh logged-in session.
+Not affiliated with AKD, Certilia or the Government of Croatia.
+
+## License
+
+[MIT](LICENSE)

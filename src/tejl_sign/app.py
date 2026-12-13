@@ -24,7 +24,14 @@ PAD = 6
 class App:
     def __init__(self, root: tk.Tk, files: list[str]):
         self.root = root
-        root.title("tejl-sign")
+        root.title("Tejl Sign")
+        icon = Path(__file__).resolve().parents[2] / "assets" / "icon.png"
+        if icon.exists():
+            try:
+                self._icon = tk.PhotoImage(file=str(icon)).subsample(4, 4)
+                root.iconphoto(True, self._icon)
+            except tk.TclError:
+                pass
         root.geometry("1320x860")
         root.minsize(1100, 700)
 
@@ -194,7 +201,7 @@ class App:
             v[key] = tk.StringVar()
             ttk.Label(g, text=label).grid(row=i, column=0, sticky="w")
             ttk.Entry(g, textvariable=v[key], width=20).grid(row=i, column=1, sticky="ew", pady=1)
-        ttk.Label(det, text="Empty reason = 'Ponuda' / 'Qualified electronic signature'.",
+        ttk.Label(det, text="Empty reason = 'Kvalificirani elektronički potpis' / 'Qualified electronic signature'.",
                   foreground="gray").pack(anchor="w", padx=PAD, pady=(0, PAD))
 
         row = ttk.Frame(parent)

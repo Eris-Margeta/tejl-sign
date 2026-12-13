@@ -22,7 +22,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass, fields as dc_fields
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
 DEFAULT_LIB = "/Applications/CertiliaMiddleware.app/Contents/pkcs11/libCertiliaPkcs11.dylib"
 CA_DIR = "/Applications/CertiliaMiddleware.app/Contents/certificates"
@@ -90,7 +90,7 @@ class SignOptions:
     lib: str = DEFAULT_LIB
 
     @classmethod
-    def from_dict(cls, data: dict | None) -> "SignOptions":
+    def from_dict(cls, data: dict | None) -> SignOptions:
         known = {f.name: f for f in dc_fields(cls)}
         clean = {}
         for k, v in (data or {}).items():
@@ -100,7 +100,7 @@ class SignOptions:
         opts.validate()
         return opts
 
-    def merged(self, overrides: dict | None) -> "SignOptions":
+    def merged(self, overrides: dict | None) -> SignOptions:
         d = asdict(self)
         d.update({k: v for k, v in (overrides or {}).items() if v is not None})
         return SignOptions.from_dict(d)
@@ -803,7 +803,7 @@ def sign_one(signer, src: Path, dst: Path, opts: SignOptions) -> dict:
         prior_sigs = len(PdfFileReader(chk).embedded_signatures)
     base_field = "Signature" if lang == "en" else "Potpis"
     field = base_field if prior_sigs == 0 else f"{base_field}_{prior_sigs + 1}"
-    reason = opts.reason or ("Qualified electronic signature" if lang == "en" else "Ponuda")
+    reason = opts.reason or ("Qualified electronic signature" if lang == "en" else "Kvalificirani elektronički potpis")
 
     style = None
     if opts.visible:

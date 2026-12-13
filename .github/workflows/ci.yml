@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff check src scripts tests
+
+  test:
+    name: test (macOS, Python ${{ matrix.python }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - name: CLI smoke test
+        run: |
+          uv run tejl-sign --help
+          uv run python -c "import tejl_sign.mcp_server, tejl_sign.connect"
+      - name: Build the app bundle and icon
+        run: |
+          uv run python scripts/make-icon.py
+          ./scripts/make-mac-app.sh "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/Tejl Sign.app/Contents/Resources/TejlSign.icns"

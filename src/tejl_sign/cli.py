@@ -103,7 +103,7 @@ def main() -> None:
     s.add_argument("--lang", choices=list(core.LANGS), default="auto", help="stamp language: auto-detect from PDF (default), hr, or en")
     s.add_argument("--anchor", default=None, help="text next to which the visible signature goes (default: signer Stamp/M.P. box, else 'M.P.', '' = bottom right)")
     s.add_argument("--box", default=None, help="explicit signature box on last page: x1,y1,x2,y2 in PDF points")
-    s.add_argument("--reason", default=None, help="signature reason metadata (default: 'Qualified electronic signature' for en, 'Ponuda' for hr)")
+    s.add_argument("--reason", default=None, help="signature reason metadata (default: 'Qualified electronic signature' for en, 'Kvalificirani elektronički potpis' for hr)")
     s.add_argument("--location", default="Rijeka")
     s.add_argument("--cert-label", default=None)
     s.add_argument("--tsa", default=None, help="RFC 3161 timestamp server URL (PAdES-B-T)")

@@ -1,8 +1,23 @@
 [project]
 name = "tejl-sign"
 version = "0.1.0"
-description = "PAdES signing of PDFs with the Croatian eOI card: CLI, desktop app and MCP server"
+description = "Sign PDFs with the Croatian eOI ID card (qualified PAdES) on macOS: desktop app, CLI and MCP server for Claude and Codex"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["pdf", "signature", "pades", "eidas", "eoi", "certilia", "qes", "mcp", "croatia"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: MacOS X",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: Croatian",
+    "Natural Language :: English",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business",
+    "Topic :: Security :: Cryptography",
+]
 authors = [
     { name = "Eris Margeta", email = "eris.margeta@gmail.com" }
 ]
@@ -15,6 +30,10 @@ dependencies = [
     "segno>=1.6.6",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Eris-Margeta/tejl-sign"
+Issues = "https://github.com/Eris-Margeta/tejl-sign/issues"
+
 [project.scripts]
 tejl-sign = "tejl_sign.cli:main"
 tejl-sign-app = "tejl_sign.app:main"
@@ -23,3 +42,19 @@ tejl-sign-mcp = "tejl_sign.mcp_server:main"
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

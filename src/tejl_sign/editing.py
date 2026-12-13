@@ -74,7 +74,7 @@ def parse_tounicode(cmap: str) -> tuple[dict[str, tuple[int, int]], int]:
     nbytes = 1
     for sec in re.findall(r"beginbfchar(.*?)endbfchar", cmap, re.S):
         pairs = _HEX.findall(sec)
-        for src, dst in zip(pairs[::2], pairs[1::2]):
+        for src, dst in zip(pairs[::2], pairs[1::2], strict=False):
             ch = _utf16(dst)
             nbytes = max(nbytes, len(src) // 2)
             if len(ch) == 1:
@@ -106,7 +106,7 @@ def _page_fonts(doc, page) -> list[dict]:
     """Fonts used on the page: xref, base name, and a char->code map when one can be built."""
     out = []
     seen = set()
-    for xref, ext, ftype, basefont, refname, encoding, *_ in page.get_fonts(full=True):
+    for xref, _ext, ftype, basefont, _refname, encoding, *_ in page.get_fonts(full=True):
         if xref in seen:  # the same font object listed under several resource names
             continue
         seen.add(xref)
@@ -212,7 +212,7 @@ def replace_span(pdf_path: Path, span: Span, new_text: str) -> dict:
         page = doc[span.page]
         # re-find the span (the caller's copy may be stale)
         cur = [s for s in list_spans(pdf_path, span.page) if s.text == span.text and
-               all(abs(a - b) < 0.5 for a, b in zip(s.bbox, span.bbox))]
+               all(abs(a - b) < 0.5 for a, b in zip(s.bbox, span.bbox, strict=True))]
         if not cur:
             raise SignError("that text has changed on the page; reload and try again")
         fonts = _page_fonts(doc, page)
