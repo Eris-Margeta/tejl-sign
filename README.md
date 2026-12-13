@@ -43,6 +43,13 @@ the copy (*Open in PDF editor*), then sign it again: with no output folder set, 
 version goes back to the signed file's folder and replaces the old one. The signed file itself is
 never changed by unlocking.
 
+**Edit text in the app**: tick **✎ Edit text** above the preview, click any piece of text, type
+the new text (or *Delete text*) and *Apply*; *Undo edit* steps back. A signed file is first
+unlocked into an editable copy. New text is written with the document's own embedded font, so it
+looks the same; any character that never appears in the document in that font cannot be drawn
+with it (embedded fonts are subsets), and the dialog warns before that piece falls back to
+Arial / Times New Roman. Edits are single text runs (one line, one font), meant for small fixes.
+
 ## Claude / Codex (MCP)
 
 The app's **AI connections** tab registers the `tejl-sign` MCP server (stdio) with Claude Code

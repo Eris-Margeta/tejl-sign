@@ -90,6 +90,9 @@ def cmd_unlock(args) -> None:
 
 
 def main() -> None:
+    import logging
+    logging.getLogger("pyhanko").setLevel(logging.CRITICAL)  # untrusted test certs log tracebacks
+    logging.getLogger("pyhanko_certvalidator").setLevel(logging.CRITICAL)
     ap = argparse.ArgumentParser(description=core.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lib", default=core.DEFAULT_LIB, help="PKCS#11 module (Certilia middleware)")
     sub = ap.add_subparsers(dest="cmd", required=True)

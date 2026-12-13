@@ -14,7 +14,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import connect, core
+from . import connect, core, editing
 from .core import SignError, SignOptions
 from .settings import load_settings, save_settings, settings_path
 
@@ -38,6 +38,9 @@ class App:
         self.box_page: int | None = None
         self._preview_job = None
         self._drag = None
+        self.edit_mode = tk.BooleanVar(value=False)
+        self.spans: list = []
+        self.undo: dict[Path, list[bytes]] = {}
 
         self.v: dict[str, tk.Variable] = {}
         nb = ttk.Notebook(root)
@@ -67,7 +70,7 @@ class App:
         left.grid(row=0, column=0, sticky="ns", padx=(0, PAD))
         docs = ttk.LabelFrame(left, text="Documents")
         docs.pack(fill="both", expand=True)
-        self.listbox = tk.Listbox(docs, width=34, height=18, selectmode="extended", activestyle="none")
+        self.listbox = tk.Listbox(docs, width=34, height=18, selectmode="extended", activestyle="none", exportselection=False)
         self.listbox.pack(fill="both", expand=True, padx=PAD, pady=PAD)
         self.listbox.bind("<<ListboxSelect>>", lambda _: self._on_select())
         self.listbox.bind("<Double-Button-1>", lambda _: self._open_current())
@@ -89,7 +92,7 @@ class App:
                   foreground="gray").pack(anchor="w", padx=PAD, pady=(0, PAD))
 
         # center: preview
-        mid = ttk.LabelFrame(tab, text="Preview  (drag on the page to place the seal exactly)")
+        mid = ttk.LabelFrame(tab, text="Preview  (drag on the page to place the seal · ✎ Edit text: click any text to change it)")
         mid.grid(row=0, column=1, sticky="nsew")
         mid.rowconfigure(1, weight=1)
         mid.columnconfigure(0, weight=1)
@@ -99,6 +102,9 @@ class App:
         self.page_label = ttk.Label(nav, text="no document", width=16, anchor="center")
         self.page_label.pack(side="left")
         ttk.Button(nav, text="▶", width=3, command=lambda: self._turn(1)).pack(side="left")
+        ttk.Checkbutton(nav, text="✎ Edit text", variable=self.edit_mode, command=self._toggle_edit).pack(side="left", padx=(PAD, 0))
+        self.undo_btn = ttk.Button(nav, text="Undo edit", command=self._undo_edit, state="disabled")
+        self.undo_btn.pack(side="left", padx=4)
         self.place_label = ttk.Label(nav, text="", foreground="gray")
         self.place_label.pack(side="left", padx=PAD)
         self.sig_label = ttk.Label(nav, text="", foreground="gray")
@@ -283,6 +289,9 @@ class App:
         return self.files[sel[0]] if sel else (self.files[0] if self.files else None)
 
     def _on_select(self):
+        cur = self._current()
+        if self.edit_mode.get() and cur is not None and core.signature_summary(cur)["signed"]:
+            self.edit_mode.set(False)  # signed files can't be edited; the toggle offers to unlock
         self.box_page = None
         self._schedule_preview(reset_page=True)
         self._show_sig_status()
@@ -356,7 +365,8 @@ class App:
         info = core.pdf_info(src)
         n = info["pages"]
         self.preview_page = max(0, min(self.preview_page, n - 1))
-        draw_box = box if (box is not None and self.preview_page == self.box_page and self.v["visible"].get()) else None
+        draw_box = box if (box is not None and self.preview_page == self.box_page and self.v["visible"].get()
+                           and not self.edit_mode.get()) else None
         h = max(200, self.canvas.winfo_height() - 20)
         w = max(200, self.canvas.winfo_width() - 20)
         pw, ph = info["page_sizes_pt"][self.preview_page]
@@ -365,6 +375,16 @@ class App:
         self.preview_img = tk.PhotoImage(data=base64.b64encode(png).decode())
         self.canvas.create_image(10, 10, anchor="nw", image=self.preview_img)
         self.page_label.configure(text=f"page {self.preview_page + 1} / {n}")
+        self.spans = []
+        if self.edit_mode.get():
+            self.spans = editing.list_spans(src, self.preview_page)
+            sc = self.preview_scale
+            for sp in self.spans:
+                x0, y0, x1, y1 = sp.bbox
+                self.canvas.create_rectangle(10 + x0 * sc, 10 + y0 * sc, 10 + x1 * sc, 10 + y1 * sc,
+                                             outline="#60a5fa", dash=(2, 2), tags=("span", f"span{sp.index}"))
+            self.place_label.configure(text="Edit mode: click a piece of text to change or delete it", foreground="#2563eb")
+        self.undo_btn.configure(state="normal" if self.undo.get(src) else "disabled")
 
     def _turn(self, step: int):
         self.preview_page += step
@@ -372,6 +392,9 @@ class App:
 
     def _drag_start(self, ev):
         if self._current() is None:
+            return
+        if self.edit_mode.get():
+            self._pick_span(ev)
             return
         self._drag = (ev.x, ev.y)
         self.canvas.delete("drag")
@@ -400,6 +423,112 @@ class App:
         self.v["width"].set(f"{max(60, x2 - x1):.0f}")
         self.v["height"].set(f"{max(24, y2 - y1):.0f}")
         self.v["visible"].set(True)
+
+    # ---------- text editing ----------
+
+    def _toggle_edit(self):
+        cur = self._current()
+        if self.edit_mode.get() and cur is not None:
+            info = core.signature_summary(cur)
+            if info["signed"]:
+                if not messagebox.askokcancel("Edit text", (
+                        f"{cur.name} is signed{' and locked' if info['locked'] else ''}. Editing needs an unsigned "
+                        "copy.\n\nUnlock an editable copy now? The signed file is not changed; sign the copy "
+                        "again when you are done.")):
+                    self.edit_mode.set(False)
+                    return
+                try:
+                    r = core.unlock_pdf(cur)
+                except SignError as e:
+                    self.edit_mode.set(False)
+                    messagebox.showerror("tejl-sign", str(e))
+                    return
+                self._log(f"unlocked: {r['unlocked']}  ({r['method']})")
+                self._select_file(Path(r["unlocked"]))
+        self._render_preview()
+
+    def _select_file(self, path: Path):
+        path = path.resolve()
+        self._add_files([path])
+        i = self.files.index(path)
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(i)
+        self.listbox.see(i)
+        self._on_select()
+
+    def _pick_span(self, ev):
+        sc = self.preview_scale
+        x, y = (ev.x - 10) / sc, (ev.y - 10) / sc
+        hits = [sp for sp in self.spans if sp.bbox[0] - 1 <= x <= sp.bbox[2] + 1 and sp.bbox[1] - 1 <= y <= sp.bbox[3] + 1]
+        if not hits:
+            return
+        sp = min(hits, key=lambda s: (s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1]))
+        self.canvas.itemconfigure(f"span{sp.index}", outline="#2563eb", dash=(), width=2)
+        self._edit_dialog(sp)
+
+    def _edit_dialog(self, sp):
+        src = self._current()
+        win = tk.Toplevel(self.root)
+        win.title("Edit text")
+        win.transient(self.root)
+        win.resizable(True, False)
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"Font: {sp.font} · {sp.size:.1f} pt · page {sp.page + 1}", foreground="gray").pack(anchor="w")
+        var = tk.StringVar(value=sp.text.rstrip())
+        ent = ttk.Entry(frm, textvariable=var, width=max(40, min(100, len(sp.text) + 10)), font=("", 14))
+        ent.pack(fill="x", pady=8)
+        note = ttk.Label(frm, text="", wraplength=560)
+        note.pack(anchor="w")
+
+        def check(*_):
+            cov = editing.font_coverage(src, sp, var.get())
+            if not var.get():
+                note.configure(text="Empty = delete this text.", foreground="gray")
+            elif cov["usable"]:
+                note.configure(text="✓ Uses the document's own font.", foreground="#15803d")
+            else:
+                miss = " ".join(cov["missing"]) or "?"
+                note.configure(text=(f"⚠ Not in the document's font: {miss}  → this piece of text will use a similar "
+                                     "system font (Arial / Times New Roman)."), foreground="#b45309")
+
+        var.trace_add("write", check)
+        check()
+
+        def apply(text):
+            before = src.read_bytes()
+            try:
+                r = editing.replace_span(src, sp, text)
+            except SignError as e:
+                messagebox.showerror("tejl-sign", str(e), parent=win)
+                return
+            except Exception as e:
+                messagebox.showerror("tejl-sign", f"{type(e).__name__}: {e}", parent=win)
+                return
+            self.undo.setdefault(src, []).append(before)
+            self._log(f"edited p{r['page']}: {r['old'].strip()!r} → {r['new']!r}  [{r['font']}]")
+            win.destroy()
+            self._render_preview()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Apply", command=lambda: apply(var.get())).pack(side="right")
+        ttk.Button(btns, text="Cancel", command=lambda: (win.destroy(), self._render_preview())).pack(side="right", padx=6)
+        ttk.Button(btns, text="Delete text", command=lambda: apply("")).pack(side="left")
+        win.bind("<Return>", lambda _: apply(var.get()))
+        win.bind("<Escape>", lambda _: (win.destroy(), self._render_preview()))
+        win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy(), self._render_preview()))
+        ent.focus_set()
+        ent.select_range(0, "end")
+
+    def _undo_edit(self):
+        src = self._current()
+        stack = self.undo.get(src) if src else None
+        if not stack:
+            return
+        src.write_bytes(stack.pop())
+        self._log(f"undid last edit in {src.name}")
+        self._render_preview()
 
     # ---------- actions ----------
 
@@ -480,12 +609,9 @@ class App:
                 continue
             self._log(f"unlocked: {r['unlocked']}  ({r['method']})")
             self._add_files([Path(r["unlocked"])])
-        last = Path(core.unlocked_path(signed[-1])).resolve()
-        if last in self.files:
-            i = self.files.index(last)
-            self.listbox.selection_clear(0, "end")
-            self.listbox.selection_set(i)
-            self._on_select()
+        last = Path(core.unlocked_path(signed[-1]))
+        if last.exists():
+            self._select_file(last)
 
     def _open_current(self):
         cur = self._current()
